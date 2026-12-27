@@ -188,6 +188,13 @@ impl ConsoleSession for SerialSession {
         Ok(())
     }
 
+    async fn disconnect_reason(&mut self) -> Option<String> {
+        if self.port.is_none() {
+            return Some(format!("Serial session '{}' closed", self.target));
+        }
+        None
+    }
+
     fn session_type(&self) -> &'static str {
         "serial"
     }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
@@ -62,6 +62,14 @@ pub trait ConsoleSession: Send + Sync {
     async fn close(&mut self) -> Result<(), String>;
     fn session_type(&self) -> &'static str;
     fn target(&self) -> &str;
+
+    /// Returns Some(reason) when the peer/process/port is no longer connected.
+    /// Backends that keep buffered output should keep returning it from read();
+    /// callers combine this with read() to append a disconnect marker to cached output
+    /// or report a bare "disconnected" state when no output is left.
+    async fn disconnect_reason(&mut self) -> Option<String> {
+        None
+    }
 
     async fn set_dtr_rts(&mut self, _dtr: Option<bool>, _rts: Option<bool>) -> Result<(), String> {
         Err("DTR/RTS control is only supported on serial sessions".to_string())
@@ -184,6 +192,8 @@ pub struct SessionEntry {
     pub lock_state: Mutex<Option<SessionLockInfo>>,
     pub busy_state: Mutex<Option<SessionBusyInfo>>,
     pub ingest_sink: Option<(Arc<StdMutex<VecDeque<u8>>>, Arc<Notify>)>,
+    /// Ensures a peer-disconnect event is logged only once per session.
+    pub disconnect_logged: AtomicBool,
 }
 
 pub struct HistoryBuffer {
@@ -313,6 +323,7 @@ impl SessionManager {
             lock_state: Mutex::new(None),
             busy_state: Mutex::new(None),
             ingest_sink: None,
+            disconnect_logged: AtomicBool::new(false),
         });
         self.sessions.write().await.insert(id, entry);
     }
@@ -332,6 +343,7 @@ impl SessionManager {
             lock_state: Mutex::new(None),
             busy_state: Mutex::new(None),
             ingest_sink: Some((rx_buf, rx_notify)),
+            disconnect_logged: AtomicBool::new(false),
         });
         self.sessions.write().await.insert(id.clone(), entry);
         self.record_event(
@@ -533,6 +545,29 @@ impl SessionManager {
             .get(session_id)
             .map(|e| e.session.clone())
             .ok_or_else(|| format!("Unknown session_id: '{}'", session_id))
+    }
+
+    /// Logs a single "disconnect" system event the first time a peer disconnect is observed.
+    pub async fn report_disconnect_once(&self, session_id: &str, reason: &str) {
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(session_id).cloned()
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        if entry.disconnect_logged.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.record_event(
+            session_id,
+            "system",
+            "info",
+            "disconnect",
+            format!("Peer disconnected: {}", reason),
+            0,
+        )
+        .await;
     }
 
     pub async fn record_event(

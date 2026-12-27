@@ -189,6 +189,19 @@ impl ConsoleSession for ProcessSession {
         Ok(())
     }
 
+    async fn disconnect_reason(&mut self) -> Option<String> {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Some(format!("Process '{}' exited: {}", self.target, status));
+                }
+                Ok(None) => return None,
+                Err(e) => return Some(format!("Process '{}' wait error: {}", self.target, e)),
+            }
+        }
+        Some(format!("Process session '{}' closed", self.target))
+    }
+
     fn session_type(&self) -> &'static str {
         "process"
     }

@@ -140,6 +140,19 @@ impl ConsoleSession for RawTcpSession {
         Ok(())
     }
 
+    async fn disconnect_reason(&mut self) -> Option<String> {
+        if self.writer.is_none() {
+            return Some(format!("Raw TCP session '{}' closed", self.target));
+        }
+        if self.reader_task.as_ref().is_some_and(|t| t.is_finished()) {
+            return Some(format!(
+                "Raw TCP peer '{}' closed the connection",
+                self.target
+            ));
+        }
+        None
+    }
+
     fn session_type(&self) -> &'static str {
         "tcp"
     }

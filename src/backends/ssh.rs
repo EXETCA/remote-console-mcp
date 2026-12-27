@@ -359,6 +359,16 @@ impl ConsoleSession for SshSession {
         Ok(())
     }
 
+    async fn disconnect_reason(&mut self) -> Option<String> {
+        if let Some(reason) = self.shared.lock().await.closed_reason.clone() {
+            return Some(reason);
+        }
+        if self.input_tx.is_closed() {
+            return Some("SSH transport closed".to_string());
+        }
+        None
+    }
+
     fn session_type(&self) -> &'static str {
         "ssh"
     }

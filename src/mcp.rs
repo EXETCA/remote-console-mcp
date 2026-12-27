@@ -600,6 +600,35 @@ fn err_text(msg: impl Into<String>) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::error(vec![ContentBlock::text(msg.into())]))
 }
 
+/// Marker appended to polled output when the peer has disconnected.
+const DISCONNECT_MARKER: &str = "[DISCONNECTED]";
+
+fn append_disconnect_marker(output: &str, reason: &str) -> String {
+    let mut s = output.to_string();
+    if !s.is_empty() {
+        if !s.ends_with('\n') {
+            s.push('\n');
+        }
+    }
+    s.push_str(DISCONNECT_MARKER);
+    s.push(' ');
+    s.push_str(reason);
+    s.push('\n');
+    s
+}
+
+fn disconnected_json(session_id: &str, reason: &str, output: &str) -> serde_json::Value {
+    let marker = append_disconnect_marker(output, reason);
+    json!({
+        "session_id": session_id,
+        "status": "disconnected",
+        "disconnected": true,
+        "reason": reason,
+        "output": marker,
+        "message": format!("Session already disconnected: {}", reason)
+    })
+}
+
 pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     if cleaned.len() % 2 != 0 {
@@ -952,6 +981,7 @@ impl ConsoleMcpServer {
         } else {
             guard.read(wait_ms).await
         };
+        let disconnect = guard.disconnect_reason().await;
         drop(guard);
         self.sessions.set_busy(&args.session_id, None, None).await;
 
@@ -963,7 +993,7 @@ impl ConsoleMcpServer {
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     strip_echoed_command(&text, &args.command).to_string()
                 };
-                let output = format_for_ai(&raw_text, args.max_chars);
+                let mut output = format_for_ai(&raw_text, args.max_chars);
                 if !raw_text.is_empty() {
                     self.sessions
                         .record_event_raw(
@@ -977,16 +1007,38 @@ impl ConsoleMcpServer {
                         )
                         .await;
                 }
-                ok_json(json!({
-                    "session_id": args.session_id,
-                    "output": output
-                }))
+                if let Some(reason) = disconnect {
+                    self.sessions
+                        .report_disconnect_once(&args.session_id, &reason)
+                        .await;
+                    output = append_disconnect_marker(&output, &reason);
+                    ok_json(json!({
+                        "session_id": args.session_id,
+                        "status": "disconnected",
+                        "disconnected": true,
+                        "reason": reason,
+                        "output": output
+                    }))
+                } else {
+                    ok_json(json!({
+                        "session_id": args.session_id,
+                        "status": "ok",
+                        "output": output
+                    }))
+                }
             }
             Err(e) => {
-                self.sessions
-                    .record_event(&args.session_id, "ai", "info", "error", &e, 0)
-                    .await;
-                err_text(e)
+                if let Some(reason) = disconnect {
+                    self.sessions
+                        .report_disconnect_once(&args.session_id, &reason)
+                        .await;
+                    ok_json(disconnected_json(&args.session_id, &reason, ""))
+                } else {
+                    self.sessions
+                        .record_event(&args.session_id, "ai", "info", "error", &e, 0)
+                        .await;
+                    err_text(e)
+                }
             }
         }
     }
@@ -1071,9 +1123,12 @@ impl ConsoleMcpServer {
 
         let timeout_ms = args.timeout_ms.unwrap_or(500);
         let mut guard = sess_arc.lock().await;
-        match guard.read(timeout_ms).await {
+        let read_res = guard.read(timeout_ms).await;
+        let disconnect = guard.disconnect_reason().await;
+        drop(guard);
+
+        match read_res {
             Ok(bytes) => {
-                drop(guard);
                 let raw_text = if args.read_as_hex.unwrap_or(false) {
                     format_hex_dump(&bytes)
                 } else {
@@ -1082,7 +1137,7 @@ impl ConsoleMcpServer {
                         .strip_echo_for_session(&args.session_id, &text)
                         .await
                 };
-                let output = format_for_ai(&raw_text, args.max_chars);
+                let mut output = format_for_ai(&raw_text, args.max_chars);
                 if !raw_text.is_empty() {
                     self.sessions
                         .record_event_raw(
@@ -1096,17 +1151,42 @@ impl ConsoleMcpServer {
                         )
                         .await;
                 }
-                ok_json(json!({
-                    "session_id": args.session_id,
-                    "output": output
-                }))
+                if let Some(reason) = disconnect {
+                    self.sessions
+                        .report_disconnect_once(&args.session_id, &reason)
+                        .await;
+                    if output.trim().is_empty() {
+                        ok_json(disconnected_json(&args.session_id, &reason, ""))
+                    } else {
+                        output = append_disconnect_marker(&output, &reason);
+                        ok_json(json!({
+                            "session_id": args.session_id,
+                            "status": "disconnected",
+                            "disconnected": true,
+                            "reason": reason,
+                            "output": output
+                        }))
+                    }
+                } else {
+                    ok_json(json!({
+                        "session_id": args.session_id,
+                        "status": "ok",
+                        "output": output
+                    }))
+                }
             }
             Err(e) => {
-                drop(guard);
-                self.sessions
-                    .record_event(&args.session_id, "ai", "info", "error", &e, 0)
-                    .await;
-                err_text(e)
+                if let Some(reason) = disconnect {
+                    self.sessions
+                        .report_disconnect_once(&args.session_id, &reason)
+                        .await;
+                    ok_json(disconnected_json(&args.session_id, &reason, ""))
+                } else {
+                    self.sessions
+                        .record_event(&args.session_id, "ai", "info", "error", &e, 0)
+                        .await;
+                    err_text(e)
+                }
             }
         }
     }
