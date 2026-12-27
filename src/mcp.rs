@@ -17,7 +17,7 @@ use crate::backends::tcp::RawTcpSession;
 use crate::backends::telnet::TelnetSession;
 use crate::backends::xmodem::{SerialTransferProtocol, send_file_serial};
 use crate::profiles::{DeviceProfile, ProfileStore};
-use crate::session::{ConsoleSession, SessionManager, format_for_ai};
+use crate::session::{ConsoleSession, SessionManager, format_for_ai, strip_echoed_command};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SshConnectArgs {
@@ -899,7 +899,7 @@ impl ConsoleMcpServer {
                 "ai",
                 "in",
                 &kind_in,
-                args.command,
+                args.command.clone(),
                 payload.len(),
                 Some(&payload),
             )
@@ -960,7 +960,8 @@ impl ConsoleMcpServer {
                 let raw_text = if args.read_as_hex.unwrap_or(false) {
                     format_hex_dump(&bytes)
                 } else {
-                    String::from_utf8_lossy(&bytes).into_owned()
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    strip_echoed_command(&text, &args.command).to_string()
                 };
                 let output = format_for_ai(&raw_text, args.max_chars);
                 if !raw_text.is_empty() {
@@ -1076,7 +1077,10 @@ impl ConsoleMcpServer {
                 let raw_text = if args.read_as_hex.unwrap_or(false) {
                     format_hex_dump(&bytes)
                 } else {
-                    String::from_utf8_lossy(&bytes).into_owned()
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    self.sessions
+                        .strip_echo_for_session(&args.session_id, &text)
+                        .await
                 };
                 let output = format_for_ai(&raw_text, args.max_chars);
                 if !raw_text.is_empty() {

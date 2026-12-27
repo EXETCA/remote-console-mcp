@@ -582,6 +582,22 @@ impl SessionManager {
             content_str.push_str("\n...[truncated]");
         }
 
+        // Drop/trim PTY echo of the last command sent to this session so the GUI/Web UI
+        // do not show the same command twice (as "sent" and again as "terminal output").
+        if direction == "out" {
+            if let Some(cmd) = Self::latest_in_command(&entry).await {
+                if !cmd.starts_with("[HEX]") {
+                    let stripped = strip_echoed_command(&content_str, &cmd);
+                    if stripped.trim().is_empty() && !content_str.trim().is_empty() {
+                        return;
+                    }
+                    if stripped.len() != content_str.len() {
+                        content_str = stripped.to_string();
+                    }
+                }
+            }
+        }
+
         // Only store raw_hex when bytes are non-UTF-8 (e.g. GBK/Big5/binary),
         // avoiding 2x hex memory overhead for normal UTF-8/ASCII output.
         let raw_hex = raw_bytes
@@ -663,6 +679,34 @@ impl SessionManager {
                 )
                 .await;
         }
+    }
+
+    async fn latest_in_command(entry: &SessionEntry) -> Option<String> {
+        let hist = entry.history.lock().await;
+        hist.events
+            .iter()
+            .rev()
+            .find(|e| e.direction == "in")
+            .map(|e| e.content.clone())
+    }
+
+    /// Removes the trailing command echo (if any) from `output` using the session's
+    /// most recent inbound command. Safe for non-echo backends (returns unchanged).
+    pub async fn strip_echo_for_session(&self, session_id: &str, output: &str) -> String {
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(session_id).cloned()
+        };
+        let Some(entry) = entry else {
+            return output.to_string();
+        };
+        let Some(cmd) = Self::latest_in_command(&entry).await else {
+            return output.to_string();
+        };
+        if cmd.starts_with("[HEX]") {
+            return output.to_string();
+        }
+        strip_echoed_command(output, &cmd).to_string()
     }
 
     pub async fn subscribe(&self, session_id: &str) -> Result<broadcast::Receiver<SessionEvent>, String> {
@@ -1581,6 +1625,113 @@ pub fn strip_ansi_sequences(input: &str) -> String {
     out
 }
 
+/// Skips a single ANSI escape sequence starting at `start` (which must point at ESC)
+/// and returns the byte index just past it.
+fn skip_ansi_escape(s: &str, start: usize) -> usize {
+    let b = s.as_bytes();
+    let mut i = start + 1;
+    if i >= b.len() {
+        return i;
+    }
+    match b[i] {
+        b'[' => {
+            i += 1;
+            while i < b.len() {
+                let c = b[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&c) {
+                    break;
+                }
+            }
+        }
+        b']' => {
+            i += 1;
+            while i < b.len() {
+                if b[i] == 0x07 {
+                    i += 1;
+                    break;
+                }
+                if b[i] == 0x1b && i + 1 < b.len() && b[i + 1] == b'\\' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    i
+}
+
+/// Strips the leading PTY echo of `command` from terminal `output`.
+///
+/// SSH/Telnet sessions open a PTY with echo enabled, so the first line(s) of the
+/// read-back output are the command itself (possibly wrapped across lines, with
+/// CR/LF or ANSI sequences). Returns the output with that echo removed; if the
+/// output does not start with the echoed command it is returned unchanged.
+pub fn strip_echoed_command<'a>(output: &'a str, command: &str) -> &'a str {
+    let cmd_chars: Vec<char> = command
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect();
+    if cmd_chars.is_empty() || output.is_empty() {
+        return output;
+    }
+
+    let mut idx = 0usize;
+    let mut cmd_i = 0usize;
+    while idx < output.len() && cmd_i < cmd_chars.len() {
+        if output.as_bytes()[idx] == 0x1b {
+            idx = skip_ansi_escape(output, idx);
+            continue;
+        }
+        let Some(ch) = output[idx..].chars().next() else {
+            break;
+        };
+        if ch == '\r' || ch == '\n' {
+            idx += ch.len_utf8();
+            continue;
+        }
+        if ch != cmd_chars[cmd_i] {
+            return output;
+        }
+        idx += ch.len_utf8();
+        cmd_i += 1;
+    }
+    if cmd_i < cmd_chars.len() {
+        return output;
+    }
+
+    // After the command, the echo line must end with a newline (or end of chunk).
+    // Otherwise the command only matched a prefix of some real output -> keep as-is.
+    let mut pos = idx;
+    let mut saw_newline = false;
+    loop {
+        if pos >= output.len() {
+            return "";
+        }
+        if output.as_bytes()[pos] == 0x1b {
+            pos = skip_ansi_escape(output, pos);
+            continue;
+        }
+        let ch = output[pos..].chars().next().unwrap();
+        match ch {
+            '\r' => pos += 1,
+            '\n' => {
+                pos += 1;
+                saw_newline = true;
+            }
+            ' ' | '\t' if !saw_newline => pos += 1,
+            _ => {
+                if saw_newline {
+                    return &output[pos..];
+                }
+                return output;
+            }
+        }
+    }
+}
+
 /// Cleans ANSI escape codes, compacts progress bars/duplicates, and enforces a head+tail char budget for AI responses.
 pub fn format_for_ai(input: &str, max_chars: Option<usize>) -> String {
     let stripped = strip_ansi_sequences(input);
@@ -1605,4 +1756,68 @@ pub fn format_for_ai(input: &str, max_chars: Option<usize>) -> String {
         "{}\n\n... [已省略 {} 字符以节省 Token，可通过 session_history / archive_read / archive_search 分页或检索查看] ...\n\n{}",
         head, omitted, tail
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_echoed_command;
+
+    #[test]
+    fn strip_echo_plain_with_output() {
+        assert_eq!(
+            strip_echoed_command("ls -la\r\nREADME.md\r\n", "ls -la"),
+            "README.md\r\n"
+        );
+    }
+
+    #[test]
+    fn strip_echo_only_becomes_empty() {
+        assert_eq!(strip_echoed_command("echo hi\r\n", "echo hi"), "");
+        assert_eq!(strip_echoed_command("echo hi", "echo hi"), "");
+    }
+
+    #[test]
+    fn strip_echo_wrapped_and_crlf() {
+        let out = "cd /tmp && \r\necho done\r\nOK\r\n";
+        assert_eq!(strip_echoed_command(out, "cd /tmp && echo done"), "OK\r\n");
+        let out2 = "cd /tmp && \necho done\nOK\n";
+        assert_eq!(strip_echoed_command(out2, "cd /tmp && echo done"), "OK\n");
+    }
+
+    #[test]
+    fn strip_echo_indented_next_line_keeps_indent() {
+        assert_eq!(
+            strip_echoed_command("cmd\r\n    indented\r\n", "cmd"),
+            "    indented\r\n"
+        );
+    }
+
+    #[test]
+    fn strip_echo_skips_ansi_around_command() {
+        let out = "\x1b[32msleep 1\x1b[0m\r\ndone\r\n";
+        assert_eq!(strip_echoed_command(out, "sleep 1"), "done\r\n");
+    }
+
+    #[test]
+    fn strip_echo_no_echo_returns_unchanged() {
+        // Serial/raw backends do not echo input; output must stay intact.
+        assert_eq!(strip_echoed_command("hello\r\n", "ls -la"), "hello\r\n");
+        assert_eq!(strip_echoed_command("OK\r\n", "echo hi"), "OK\r\n");
+    }
+
+    #[test]
+    fn strip_echo_command_prefix_of_longer_output_unchanged() {
+        // Output starts with the command text as a prefix of a longer word:
+        // must not be mistaken for an echo line.
+        assert_eq!(
+            strip_echoed_command("echo hixyz\r\n", "echo hi"),
+            "echo hixyz\r\n"
+        );
+    }
+
+    #[test]
+    fn strip_echo_partial_chunk_unchanged() {
+        // Echo split across chunks: partial chunk alone must stay untouched.
+        assert_eq!(strip_echoed_command("ls -l", "ls -la"), "ls -l");
+    }
 }
