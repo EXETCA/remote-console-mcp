@@ -1918,10 +1918,15 @@ impl ConsoleMcpServer {
 
     #[tool(
         name = "profile_list",
-        description = "List all saved device connection profiles from profiles.json."
+        description = "List all saved device connection profiles from profiles.json (passwords are masked)."
     )]
     pub async fn profile_list(&self) -> Result<CallToolResult, ErrorData> {
-        let list = self.profiles.list().await;
+        let mut list = self.profiles.list().await;
+        for p in &mut list {
+            if p.password.is_some() {
+                p.password = Some("******".to_string());
+            }
+        }
         ok_json(json!({ "count": list.len(), "profiles": list }))
     }
 

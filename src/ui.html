@@ -142,6 +142,19 @@
       flex-direction: column;
       height: 100vh;
       overflow: hidden;
+      position: relative;
+    }
+    .jump-latest-btn {
+      position: absolute;
+      right: 28px;
+      bottom: 96px;
+      z-index: 30;
+      background: #1f6feb;
+      border-color: #388bfd;
+      color: #fff;
+      border-radius: 999px;
+      padding: 6px 14px;
+      box-shadow: 0 4px 16px rgba(0,0,0,0.5);
     }
     .topbar {
       padding: 12px 18px;
@@ -259,6 +272,7 @@
       border-radius: 8px;
       background: var(--bg-panel);
       overflow: hidden;
+      flex-shrink: 0;
     }
     .event-card.actor-ai.dir-in {
       border-left: 3px solid var(--ai);
@@ -348,6 +362,29 @@
       cursor: pointer;
       user-select: none;
     }
+    .fs-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+    .fs-table th {
+      text-align: left;
+      color: var(--text-muted);
+      font-weight: 600;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      background: var(--bg-panel);
+    }
+    .fs-table td {
+      padding: 5px 8px;
+      border-bottom: 1px solid rgba(48,54,61,0.5);
+    }
+    .fs-table tr.fs-row { cursor: pointer; }
+    .fs-table tr.fs-row:hover td { background: var(--bg-elev); }
   </style>
 </head>
 <body>
@@ -358,7 +395,10 @@
           <span class="dot"></span>
           <span>Remote Console MCP</span>
         </div>
-        <button id="refreshBtn" title="刷新会话列表">刷新</button>
+        <div style="display:flex;gap:6px;">
+          <button id="newSessBtn" class="primary" title="本地安全登录并启动会话（密码不经过AI）">+ 新建</button>
+          <button id="refreshBtn" title="刷新会话列表">刷新</button>
+        </div>
       </div>
       <div class="session-list" id="sessionList"></div>
     </aside>
@@ -370,6 +410,10 @@
           <span class="topbar-sub" id="currentTarget"></span>
         </div>
         <div class="topbar-actions">
+          <label class="checkbox-label" title="勾选后新消息到达时自动拉取并滚动显示最新；取消勾选可停留在当前位置阅读历史">
+            <input type="checkbox" id="autoFollowToggle" checked />
+            <span>自动显示最新消息</span>
+          </label>
           <label class="checkbox-label" title="定时读取终端缓冲输出，观察AI或远端主动输出">
             <input type="checkbox" id="autoPollToggle" />
             <span>自动轮询输出</span>
@@ -422,22 +466,98 @@
         </div>
       </section>
 
+      <button id="jumpLatestBtn" class="jump-latest-btn" style="display:none;" title="跳转到最新消息">↓ 有新消息</button>
+
       <section id="fsModal" style="display:none;position:fixed;inset:48px;background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;z-index:50;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px rgba(0,0,0,0.6);">
         <div style="padding:10px 14px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;">
           <strong id="fsOsBadge">远端文件</strong>
           <input id="fsPathInput" type="text" placeholder="输入路径 (支持 / 和 \ 自动转换)..." style="flex:1;font-family:var(--mono);" />
+          <button id="fsDetailBtn" title="切换完整 ls -la 详情表格">详细</button>
           <button id="fsUpBtn">上级</button>
           <button id="fsGoBtn" class="primary">跳转</button>
           <button id="fsCloseBtn">关闭</button>
         </div>
-        <div style="flex:1;display:grid;grid-template-columns:300px 1fr;overflow:hidden;">
-          <div id="fsList" style="border-right:1px solid var(--border);overflow-y:auto;padding:8px;"></div>
+        <div id="fsGrid" style="flex:1;display:grid;grid-template-columns:300px 1fr;overflow:hidden;">
+          <div id="fsList" style="border-right:1px solid var(--border);overflow:auto;padding:8px;"></div>
           <div style="display:flex;flex-direction:column;overflow:hidden;padding:10px;gap:8px;">
             <div style="display:flex;justify-content:space-between;align-items:center;">
               <span id="fsFileTitle" style="font-family:var(--mono);color:var(--text-muted);">未选择文件</span>
               <button id="fsSaveBtn" class="primary" disabled>保存修改</button>
             </div>
             <textarea id="fsEditor" style="flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:10px;font-family:var(--mono);font-size:12px;resize:none;"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <section id="loginModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:60;align-items:center;justify-content:center;">
+        <div style="width:460px;max-width:94vw;background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;padding:18px;display:flex;flex-direction:column;gap:10px;box-shadow:0 16px 48px rgba(0,0,0,0.6);">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:15px;">新建会话 / 本地登录（密码不经过 AI）</strong>
+            <button id="loginCloseBtn">关闭</button>
+          </div>
+          <label style="display:flex;flex-direction:column;gap:4px;">连接类型
+            <select id="loginType">
+              <option value="ssh">SSH</option>
+              <option value="serial">Serial (串口)</option>
+              <option value="telnet">Telnet</option>
+              <option value="tcp">Raw TCP (J-Link RTT / QEMU / OpenOCD)</option>
+              <option value="process">本地进程 (adb / openocd / gdb)</option>
+              <option value="ingest">只读注入通道 (Ingest)</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;">自定义会话 ID (可选)
+            <input id="loginSessName" type="text" placeholder="留空自动生成，如 sess-1234abcd" />
+          </label>
+          <div id="loginFieldsHost" style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:grid;grid-template-columns:1fr 100px;gap:8px;">
+              <label style="display:flex;flex-direction:column;gap:4px;">主机 / IP
+                <input id="loginHost" type="text" placeholder="192.168.3.21" />
+              </label>
+              <label style="display:flex;flex-direction:column;gap:4px;">端口
+                <input id="loginPort" type="number" value="22" />
+              </label>
+            </div>
+          </div>
+          <div id="loginFieldsSsh" style="display:flex;flex-direction:column;gap:8px;">
+            <label style="display:flex;flex-direction:column;gap:4px;">用户名
+              <input id="loginUser" type="text" placeholder="root" />
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;">密码 (仅本地使用，AI 不可见)
+              <input id="loginPass" type="password" placeholder="输入 SSH 密码" />
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;">私钥路径 (可选)
+              <input id="loginKeyPath" type="text" placeholder="C:\Users\...\id_ed25519" />
+            </label>
+          </div>
+          <div id="loginFieldsSerial" style="display:none;flex-direction:column;gap:8px;">
+            <div style="display:grid;grid-template-columns:1fr 130px;gap:8px;">
+              <label style="display:flex;flex-direction:column;gap:4px;">串口设备
+                <input id="loginSerialPath" type="text" placeholder="COM14 或 /dev/ttyUSB0" />
+              </label>
+              <label style="display:flex;flex-direction:column;gap:4px;">波特率
+                <input id="loginBaud" type="number" value="115200" />
+              </label>
+            </div>
+          </div>
+          <div id="loginFieldsProc" style="display:none;flex-direction:column;gap:8px;">
+            <label style="display:flex;flex-direction:column;gap:4px;">命令 / 可执行文件
+              <input id="loginCmd" type="text" placeholder="adb" />
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px;">参数 (空格分隔)
+              <input id="loginArgs" type="text" placeholder="shell" />
+            </label>
+          </div>
+          <div id="loginFieldsIngest" style="display:none;flex-direction:column;gap:8px;">
+            <label style="display:flex;flex-direction:column;gap:4px;">来源标签
+              <input id="loginSourceLabel" type="text" placeholder="J-Link RTT" />
+            </label>
+          </div>
+          <label style="display:flex;flex-direction:column;gap:4px;">保存为设备预设名称 (可选，留空不保存)
+            <input id="loginSaveProfile" type="text" placeholder="例如: taishanpi-uart" />
+          </label>
+          <div id="loginErr" style="color:var(--err);font-size:12px;"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button id="loginSubmitBtn" class="primary">立即连接</button>
           </div>
         </div>
       </section>
@@ -489,6 +609,8 @@
       clearMode: 'divider',
       eventSource: null,
       autoPollTimer: null,
+      autoFollow: true,
+      unseenCount: 0,
     };
 
     const el = {
@@ -502,6 +624,8 @@
       readNowBtn: document.getElementById('readNowBtn'),
       fsBtn: document.getElementById('fsBtn'),
       fsModal: document.getElementById('fsModal'),
+      fsGrid: document.getElementById('fsGrid'),
+      fsDetailBtn: document.getElementById('fsDetailBtn'),
       fsOsBadge: document.getElementById('fsOsBadge'),
       fsPathInput: document.getElementById('fsPathInput'),
       fsUpBtn: document.getElementById('fsUpBtn'),
@@ -517,7 +641,32 @@
       watcherInput: document.getElementById('watcherInput'),
       addWatcherBtn: document.getElementById('addWatcherBtn'),
       closeSessBtn: document.getElementById('closeSessBtn'),
+      newSessBtn: document.getElementById('newSessBtn'),
+      loginModal: document.getElementById('loginModal'),
+      loginCloseBtn: document.getElementById('loginCloseBtn'),
+      loginType: document.getElementById('loginType'),
+      loginSessName: document.getElementById('loginSessName'),
+      loginHost: document.getElementById('loginHost'),
+      loginPort: document.getElementById('loginPort'),
+      loginUser: document.getElementById('loginUser'),
+      loginPass: document.getElementById('loginPass'),
+      loginKeyPath: document.getElementById('loginKeyPath'),
+      loginSerialPath: document.getElementById('loginSerialPath'),
+      loginBaud: document.getElementById('loginBaud'),
+      loginCmd: document.getElementById('loginCmd'),
+      loginArgs: document.getElementById('loginArgs'),
+      loginSourceLabel: document.getElementById('loginSourceLabel'),
+      loginSaveProfile: document.getElementById('loginSaveProfile'),
+      loginErr: document.getElementById('loginErr'),
+      loginSubmitBtn: document.getElementById('loginSubmitBtn'),
+      loginFieldsHost: document.getElementById('loginFieldsHost'),
+      loginFieldsSsh: document.getElementById('loginFieldsSsh'),
+      loginFieldsSerial: document.getElementById('loginFieldsSerial'),
+      loginFieldsProc: document.getElementById('loginFieldsProc'),
+      loginFieldsIngest: document.getElementById('loginFieldsIngest'),
       refreshBtn: document.getElementById('refreshBtn'),
+      autoFollowToggle: document.getElementById('autoFollowToggle'),
+      jumpLatestBtn: document.getElementById('jumpLatestBtn'),
       autoPollToggle: document.getElementById('autoPollToggle'),
       appendNlToggle: document.getElementById('appendNlToggle'),
       nlStyle: document.getElementById('nlStyle'),
@@ -733,6 +882,8 @@
       state.selectedId = id;
       state.selectedStatus = status;
       state.selectedArchiveId = null;
+      state.unseenCount = 0;
+      updateJumpBtn();
       renderSessionList();
       updateControls();
 
@@ -776,6 +927,8 @@
       state.selectedId = null;
       state.selectedStatus = 'archive';
       state.selectedArchiveId = archiveId;
+      state.unseenCount = 0;
+      updateJumpBtn();
       if (state.eventSource) {
         state.eventSource.close();
         state.eventSource = null;
@@ -846,22 +999,34 @@
         renderEvents(true);
         return;
       }
-      const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
       const empty = pane.querySelector('.empty-state');
       if (empty) empty.remove();
       pane.insertAdjacentHTML('beforeend', renderEventCardHtml(ev));
       while (pane.children.length > 2000) {
         pane.firstElementChild.remove();
       }
-      if (nearBottom) {
+      if (state.autoFollow) {
+        state.unseenCount = 0;
+        updateJumpBtn();
         pane.scrollTop = pane.scrollHeight;
+      } else {
+        state.unseenCount += 1;
+        updateJumpBtn();
+      }
+    }
+
+    function updateJumpBtn() {
+      if (state.unseenCount > 0 && !state.autoFollow) {
+        el.jumpLatestBtn.style.display = '';
+        el.jumpLatestBtn.textContent = `↓ ${state.unseenCount} 条新消息，跳到最新`;
+      } else {
+        el.jumpLatestBtn.style.display = 'none';
       }
     }
 
     function renderEvents(scrollBottom = false) {
       if (!state.selectedId && !state.selectedArchiveId) return;
       const pane = el.eventsPane;
-      const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
 
       let filtered = state.events.filter(matchesFilter);
       if (state.clearMode === 'follow') {
@@ -880,7 +1045,11 @@
 
       pane.innerHTML = filtered.map(renderEventCardHtml).join('');
 
-      if (scrollBottom || nearBottom) {
+      if (scrollBottom || state.autoFollow) {
+        if (state.autoFollow) {
+          state.unseenCount = 0;
+          updateJumpBtn();
+        }
         pane.scrollTop = pane.scrollHeight;
       }
     }
@@ -947,6 +1116,21 @@
       await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/close`, { method: 'POST' });
       await fetchSessions();
       await selectSession(state.selectedId, 'closed');
+    });
+
+    el.autoFollowToggle.addEventListener('change', () => {
+      state.autoFollow = el.autoFollowToggle.checked;
+      if (state.autoFollow) {
+        state.unseenCount = 0;
+        updateJumpBtn();
+        el.eventsPane.scrollTop = el.eventsPane.scrollHeight;
+      }
+    });
+
+    el.jumpLatestBtn.addEventListener('click', () => {
+      state.unseenCount = 0;
+      updateJumpBtn();
+      el.eventsPane.scrollTop = el.eventsPane.scrollHeight;
     });
 
     el.autoPollToggle.addEventListener('change', () => {
@@ -1042,6 +1226,52 @@
 
     let fsParentPath = null;
     let fsCurrentFilePath = null;
+    let fsDetailMode = false;
+    let fsCurrentEntries = [];
+
+    function renderFsEntries() {
+      el.fsGrid.style.gridTemplateColumns = fsDetailMode ? 'minmax(680px, 1fr)' : '300px 1fr';
+      el.fsDetailBtn.textContent = fsDetailMode ? '简洁' : '详细';
+      el.fsDetailBtn.classList.toggle('primary', fsDetailMode);
+      const entries = fsCurrentEntries || [];
+      if (fsDetailMode) {
+        el.fsList.innerHTML = entries.length ? `
+          <table class="fs-table">
+            <thead><tr>
+              <th>权限</th><th>链接</th><th>所有者</th><th>组</th><th>大小</th><th>日期</th><th>名称</th>
+            </tr></thead>
+            <tbody>
+              ${entries.map(ent => `
+                <tr class="fs-row" data-path="${escapeHtml(ent.path)}" data-dir="${ent.is_dir}">
+                  <td>${escapeHtml(ent.perms || '-')}</td>
+                  <td>${escapeHtml(ent.links || '-')}</td>
+                  <td>${escapeHtml(ent.owner || '-')}</td>
+                  <td>${escapeHtml(ent.group || '-')}</td>
+                  <td>${ent.size ?? 0}</td>
+                  <td>${escapeHtml(ent.date || '-')}</td>
+                  <td>${ent.is_dir ? '📁' : '📄'} ${escapeHtml(ent.name)}${ent.target ? ' -> ' + escapeHtml(ent.target) : ''}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        ` : '<div style="color:var(--text-muted);padding:8px;">空目录</div>';
+      } else {
+        el.fsList.innerHTML = entries.map(ent => `
+          <div class="session-item fs-entry" data-path="${escapeHtml(ent.path)}" data-dir="${ent.is_dir}">
+            <div class="session-top" style="margin-bottom:0;">
+              <span class="session-id">${ent.is_dir ? '📁' : '📄'} ${escapeHtml(ent.name)}</span>
+            </div>
+          </div>
+        `).join('');
+      }
+      el.fsList.querySelectorAll('[data-path]').forEach(node => {
+        node.addEventListener('click', () => {
+          const p = node.dataset.path;
+          if (node.dataset.dir === 'true') loadFsDir(p);
+          else loadFsFile(p);
+        });
+      });
+    }
 
     async function loadFsDir(path) {
       if (!state.selectedId) return;
@@ -1056,21 +1286,8 @@
       el.fsPathInput.value = data.path;
       fsParentPath = data.parent || null;
       el.fsUpBtn.disabled = !fsParentPath;
-      el.fsList.innerHTML = (data.entries || []).map(ent => `
-        <div class="session-item fs-entry" data-path="${escapeHtml(ent.path)}" data-dir="${ent.is_dir}">
-          <div class="session-top">
-            <span class="session-id">${ent.is_dir ? '📁' : '📄'} ${escapeHtml(ent.name)}</span>
-            <span style="color:var(--text-muted);font-size:11px;">${ent.is_dir ? '目录' : ent.size + ' B'}</span>
-          </div>
-        </div>
-      `).join('');
-      el.fsList.querySelectorAll('.fs-entry').forEach(node => {
-        node.addEventListener('click', () => {
-          const p = node.dataset.path;
-          if (node.dataset.dir === 'true') loadFsDir(p);
-          else loadFsFile(p);
-        });
-      });
+      fsCurrentEntries = data.entries || [];
+      renderFsEntries();
     }
 
     async function loadFsFile(path) {
@@ -1093,6 +1310,10 @@
       el.fsModal.style.display = 'flex';
       loadFsDir(el.fsPathInput.value || '/');
     });
+    el.fsDetailBtn.addEventListener('click', () => {
+      fsDetailMode = !fsDetailMode;
+      renderFsEntries();
+    });
     el.fsCloseBtn.addEventListener('click', () => { el.fsModal.style.display = 'none'; });
     el.fsGoBtn.addEventListener('click', () => loadFsDir(el.fsPathInput.value));
     el.fsPathInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') loadFsDir(el.fsPathInput.value); });
@@ -1109,6 +1330,65 @@
         el.statusText.textContent = `已保存 ${fsCurrentFilePath} (${data.bytes_written} B)`;
       } else {
         alert('保存失败: ' + (data.error || res.status));
+      }
+    });
+
+    function syncLoginFields() {
+      const t = el.loginType.value;
+      el.loginFieldsHost.style.display = (t === 'ssh' || t === 'telnet' || t === 'tcp') ? 'flex' : 'none';
+      el.loginFieldsSsh.style.display = (t === 'ssh') ? 'flex' : 'none';
+      el.loginFieldsSerial.style.display = (t === 'serial') ? 'flex' : 'none';
+      el.loginFieldsProc.style.display = (t === 'process') ? 'flex' : 'none';
+      el.loginFieldsIngest.style.display = (t === 'ingest') ? 'flex' : 'none';
+      if (t === 'ssh' && (!el.loginPort.value || el.loginPort.value === '23' || el.loginPort.value === '19021')) el.loginPort.value = '22';
+      if (t === 'telnet' && (!el.loginPort.value || el.loginPort.value === '22' || el.loginPort.value === '19021')) el.loginPort.value = '23';
+      if (t === 'tcp' && (!el.loginPort.value || el.loginPort.value === '22' || el.loginPort.value === '23')) el.loginPort.value = '19021';
+    }
+    el.loginType.addEventListener('change', syncLoginFields);
+    el.newSessBtn.addEventListener('click', () => {
+      el.loginErr.textContent = '';
+      syncLoginFields();
+      el.loginModal.style.display = 'flex';
+    });
+    el.loginCloseBtn.addEventListener('click', () => { el.loginModal.style.display = 'none'; });
+    el.loginSubmitBtn.addEventListener('click', async () => {
+      el.loginErr.textContent = '';
+      el.loginSubmitBtn.disabled = true;
+      const t = el.loginType.value;
+      const payload = {
+        session_type: t,
+        session_name: el.loginSessName.value.trim() || null,
+        save_profile_name: el.loginSaveProfile.value.trim() || null,
+        host: el.loginHost.value.trim() || null,
+        port: Number(el.loginPort.value) || null,
+        user: el.loginUser.value.trim() || null,
+        password: el.loginPass.value || null,
+        private_key_path: el.loginKeyPath.value.trim() || null,
+        path: el.loginSerialPath.value.trim() || null,
+        baud: Number(el.loginBaud.value) || null,
+        command: el.loginCmd.value.trim() || null,
+        args: el.loginArgs.value.trim() ? el.loginArgs.value.trim().split(/\s+/) : null,
+        source_label: el.loginSourceLabel.value.trim() || null,
+      };
+      try {
+        const res = await fetch('/api/sessions/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          el.loginErr.textContent = data.error || ('连接失败: ' + res.status);
+        } else {
+          el.loginPass.value = '';
+          el.loginModal.style.display = 'none';
+          await fetchSessions();
+          await selectSession(data.session_id, 'active');
+        }
+      } catch (e) {
+        el.loginErr.textContent = '网络错误: ' + e.message;
+      } finally {
+        el.loginSubmitBtn.disabled = false;
       }
     });
 

@@ -45,6 +45,7 @@ pub fn web_router(sessions: Arc<SessionManager>, profiles: Arc<ProfileStore>) ->
         .route("/", get(index_html))
         .route("/ui", get(index_html))
         .route("/api/sessions", get(api_list_sessions))
+        .route("/api/sessions/connect", post(api_connect_direct))
         .route("/api/sessions/{id}/history", get(api_session_history))
         .route("/api/sessions/{id}/events", get(api_session_events))
         .route("/api/sessions/{id}/send", post(api_session_send))
@@ -457,6 +458,73 @@ async fn api_delete_profile(State(st): State<WebState>, Path(name): Path<String>
     match st.profiles.delete(&name).await {
         Ok(()) => Json(json!({ "status": "deleted" })).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DirectConnectRequest {
+    pub session_type: String,
+    pub session_name: Option<String>,
+    pub save_profile_name: Option<String>,
+    pub description: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub private_key_path: Option<String>,
+    pub path: Option<String>,
+    pub baud: Option<u32>,
+    pub data_bits: Option<u8>,
+    pub parity: Option<String>,
+    pub stop_bits: Option<u8>,
+    pub flow_control: Option<String>,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub cwd: Option<String>,
+    pub source_label: Option<String>,
+}
+
+async fn api_connect_direct(
+    State(st): State<WebState>,
+    Json(req): Json<DirectConnectRequest>,
+) -> Response {
+    let profile_name = req
+        .save_profile_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let profile = DeviceProfile {
+        name: profile_name.clone().unwrap_or_else(|| "direct-login".to_string()),
+        session_type: req.session_type,
+        description: req.description,
+        host: req.host,
+        port: req.port,
+        user: req.user,
+        password: req.password,
+        private_key_path: req.private_key_path,
+        path: req.path,
+        baud: req.baud,
+        data_bits: req.data_bits,
+        parity: req.parity,
+        stop_bits: req.stop_bits,
+        flow_control: req.flow_control,
+        command: req.command,
+        args: req.args,
+        cwd: req.cwd,
+        source_label: req.source_label,
+    };
+
+    if profile_name.is_some() {
+        if let Err(e) = st.profiles.upsert(profile.clone()).await {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    }
+
+    match connect_from_profile(&st.sessions, &profile, req.session_name).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
 

@@ -27,12 +27,24 @@ const MAX_CLOSED_EVENTS: usize = 500;
 const MAX_CLOSED_BYTES: usize = 1024 * 1024; // 1 MiB per archived session
 const BROADCAST_CAPACITY: usize = 256;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteFsEntry {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
+    #[serde(default)]
+    pub perms: String,
+    #[serde(default)]
+    pub links: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

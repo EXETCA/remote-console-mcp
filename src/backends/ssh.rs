@@ -60,7 +60,8 @@ pub struct SshSession {
 }
 
 impl SshSession {
-    pub async fn connect(params: SshConnectParams) -> Result<Self, String> {
+    pub async fn connect(mut params: SshConnectParams) -> Result<Self, String> {
+        apply_ssh_config_defaults(&mut params);
         let target = format!("{}@{}:{}", params.user, params.host, params.port);
 
         let mut config = client::Config::default();
@@ -93,8 +94,9 @@ impl SshSession {
                 .map_err(|e| format!("SSH publickey auth error: {}", e))?;
             authed = res.success();
         } else if let Some(path) = &params.private_key_path {
-            let key = load_secret_key(path, params.key_passphrase.as_deref())
-                .map_err(|e| format!("Failed to load private key '{}': {}", path, e))?;
+            let expanded = expand_tilde(path);
+            let key = load_secret_key(&expanded, params.key_passphrase.as_deref())
+                .map_err(|e| format!("Failed to load private key '{}': {}", expanded, e))?;
             let hash_alg = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
             let res = handle
                 .authenticate_publickey(
@@ -113,6 +115,36 @@ impl SshSession {
                     .await
                     .map_err(|e| format!("SSH password auth error: {}", e))?;
                 authed = res.success();
+
+                if !authed {
+                    let mut kbi = handle
+                        .authenticate_keyboard_interactive_start(&params.user, None::<String>)
+                        .await
+                        .map_err(|e| format!("SSH keyboard-interactive auth error: {}", e))?;
+                    loop {
+                        match kbi {
+                            client::KeyboardInteractiveAuthResponse::Success => {
+                                authed = true;
+                                break;
+                            }
+                            client::KeyboardInteractiveAuthResponse::Failure { .. } => {
+                                break;
+                            }
+                            client::KeyboardInteractiveAuthResponse::InfoRequest {
+                                prompts,
+                                ..
+                            } => {
+                                let responses = vec![password.clone(); prompts.len()];
+                                kbi = handle
+                                    .authenticate_keyboard_interactive_respond(responses)
+                                    .await
+                                    .map_err(|e| {
+                                        format!("SSH keyboard-interactive respond error: {}", e)
+                                    })?;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -446,7 +478,7 @@ impl ConsoleSession for SshSession {
         if os == RemoteOs::Windows {
             let ps_path = norm.replace('\'', "''");
             let cmd = format!(
-                "powershell -NoProfile -Command \"Get-ChildItem -LiteralPath '{}' -Force | Select-Object Name,PSIsContainer,Length | ConvertTo-Json -Compress\"",
+                "powershell -NoProfile -Command \"Get-ChildItem -LiteralPath '{}' -Force | Select-Object Name,PSIsContainer,Length,Mode,LastWriteTime | ConvertTo-Json -Compress\"",
                 ps_path
             );
             let (code, out, err) = self.exec_raw(&cmd).await?;
@@ -485,6 +517,9 @@ impl ConsoleSession for SshSession {
                         path: full,
                         is_dir,
                         size,
+                        perms: item["Mode"].as_str().unwrap_or("").to_string(),
+                        date: item["LastWriteTime"].as_str().unwrap_or("").to_string(),
+                        ..Default::default()
                     });
                 }
             }
@@ -512,36 +547,25 @@ impl ConsoleSession for SshSession {
         let text = String::from_utf8_lossy(&out);
         let mut entries = Vec::new();
         for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("total ") {
+            let Some(item) = parse_ls_long_line(line) else {
                 continue;
-            }
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.len() < 8 {
-                continue;
-            }
-            let perms = parts[0];
-            let is_dir = perms.starts_with('d') || perms.starts_with('l');
-            let size = parts[4].parse::<u64>().unwrap_or(0);
-            let raw_name = parts[7..].join(" ");
-            let name = raw_name
-                .split(" -> ")
-                .next()
-                .unwrap_or(&raw_name)
-                .to_string();
-            if name == "." || name == ".." || name.is_empty() {
-                continue;
-            }
+            };
             let full = if norm == "/" {
-                format!("/{}", name)
+                format!("/{}", item.name)
             } else {
-                format!("{}/{}", norm.trim_end_matches('/'), name)
+                format!("{}/{}", norm.trim_end_matches('/'), item.name)
             };
             entries.push(RemoteFsEntry {
-                name,
+                name: item.name,
                 path: full,
-                is_dir,
-                size,
+                is_dir: item.is_dir,
+                size: item.size,
+                perms: item.perms,
+                links: item.links,
+                owner: item.owner,
+                group: item.group,
+                date: item.date,
+                target: item.target,
             });
         }
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
@@ -619,6 +643,107 @@ fn windows_parent_dir(path: &str) -> Option<String> {
     }
 }
 
+fn expand_tilde(path: &str) -> String {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            return std::path::PathBuf::from(home)
+                .join(rest)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn apply_ssh_config_defaults(params: &mut SshConnectParams) {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return;
+    };
+    let cfg_path = std::path::PathBuf::from(home).join(".ssh").join("config");
+    let Ok(content) = std::fs::read_to_string(&cfg_path) else {
+        return;
+    };
+
+    #[derive(Default)]
+    struct HostBlock {
+        patterns: Vec<String>,
+        hostname: Option<String>,
+        user: Option<String>,
+        port: Option<u16>,
+        identity_file: Option<String>,
+    }
+
+    let mut blocks: Vec<HostBlock> = Vec::new();
+    let mut cur: Option<HostBlock> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = parts.next().unwrap_or("").trim().trim_matches('"').to_string();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "host" {
+            if let Some(b) = cur.take() {
+                blocks.push(b);
+            }
+            cur = Some(HostBlock {
+                patterns: val.split_whitespace().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            });
+        } else if let Some(b) = cur.as_mut() {
+            match key.as_str() {
+                "hostname" => b.hostname = Some(val),
+                "user" => b.user = Some(val),
+                "port" => b.port = val.parse::<u16>().ok(),
+                "identityfile" => {
+                    if b.identity_file.is_none() {
+                        b.identity_file = Some(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(b) = cur.take() {
+        blocks.push(b);
+    }
+
+    let target_host = params.host.trim().to_string();
+    for b in blocks {
+        let matches_host = b.patterns.iter().any(|p| p == &target_host);
+        let matches_hostname = b.hostname.as_deref() == Some(target_host.as_str());
+        if matches_host || matches_hostname {
+            if matches_host {
+                if let Some(hn) = b.hostname {
+                    params.host = hn;
+                }
+            }
+            if params.user.trim().is_empty() {
+                if let Some(u) = b.user {
+                    params.user = u;
+                }
+            }
+            if params.port == 22 {
+                if let Some(p) = b.port {
+                    params.port = p;
+                }
+            }
+            if params.private_key_path.is_none() && params.private_key_pem.is_none() {
+                if let Some(id_file) = b.identity_file {
+                    params.private_key_path = Some(expand_tilde(&id_file));
+                }
+            }
+            break;
+        }
+    }
+}
+
 fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -631,4 +756,146 @@ fn shell_quote(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LsLongLine {
+    perms: String,
+    links: String,
+    owner: String,
+    group: String,
+    size: u64,
+    date: String,
+    name: String,
+    target: Option<String>,
+    is_dir: bool,
+}
+
+/// Byte ranges of each whitespace-separated token, used to preserve the exact
+/// spacing inside the date column and filenames from `ls -la` output.
+fn token_spans(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i > start {
+            spans.push((start, i));
+        }
+    }
+    spans
+}
+
+/// Parse one line of `ls -la` output (GNU coreutils / BusyBox / BSD).
+///
+/// Column layout is: `<perms> <links> <owner> <group> <size> <month> <day> <time-or-year> <name...>`
+/// The timestamp always occupies 3 whitespace-separated fields in default `ls -la` output,
+/// so the filename starts at index 8. Starting at index 7 (a previous off-by-one) swallowed
+/// the year of older entries — e.g. `Jun 19  2024 home` became `2024 home`, producing
+/// `ls: cannot access '/2024 home': No such file or directory`.
+fn parse_ls_long_line(line: &str) -> Option<LsLongLine> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("total ") {
+        return None;
+    }
+    let spans = token_spans(trimmed);
+    if spans.len() < 9 {
+        return None;
+    }
+    let field = |idx: usize| -> String { trimmed[spans[idx].0..spans[idx].1].to_string() };
+    let perms = field(0);
+    let is_dir = perms.starts_with('d') || perms.starts_with('l');
+    let size = field(4).parse::<u64>().unwrap_or(0);
+    let date = trimmed[spans[5].0..spans[7].1].to_string();
+    let raw_name = trimmed[spans[8].0..].to_string();
+    let (name, target) = if perms.starts_with('l') {
+        match raw_name.split_once(" -> ") {
+            Some((n, t)) => (n.to_string(), Some(t.to_string())),
+            None => (raw_name, None),
+        }
+    } else {
+        (raw_name, None)
+    };
+    if name == "." || name == ".." || name.is_empty() {
+        return None;
+    }
+    Some(LsLongLine {
+        perms,
+        links: field(1),
+        owner: field(2),
+        group: field(3),
+        size,
+        date,
+        name,
+        target,
+        is_dir,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expected(perms: &str, links: &str, size: u64, date: &str, name: &str, target: Option<&str>) -> LsLongLine {
+        LsLongLine {
+            perms: perms.to_string(),
+            links: links.to_string(),
+            owner: "root".to_string(),
+            group: "root".to_string(),
+            size,
+            date: date.to_string(),
+            name: name.to_string(),
+            target: target.map(|s| s.to_string()),
+            is_dir: perms.starts_with('d') || perms.starts_with('l'),
+        }
+    }
+
+    #[test]
+    fn parse_ls_long_line_extracts_all_columns_and_keeps_spaces() {
+        // Old directory: timestamp uses the year column instead of HH:MM
+        assert_eq!(
+            parse_ls_long_line("drwxr-xr-x   5 root root       4096 Jun 19  2024 home"),
+            Some(expected("drwxr-xr-x", "5", 4096, "Jun 19  2024", "home", None))
+        );
+        // Filename with spaces
+        assert_eq!(
+            parse_ls_long_line("drwxr-xr-x   2 root root       4096 Dec 27 12:00 2024 home"),
+            Some(expected("drwxr-xr-x", "2", 4096, "Dec 27 12:00", "2024 home", None))
+        );
+        // Symlink: split target arrow only for links
+        assert_eq!(
+            parse_ls_long_line("lrwxrwxrwx   1 root root          7 Dec 23  2022 bin -> usr/bin"),
+            Some(expected("lrwxrwxrwx", "1", 7, "Dec 23  2022", "bin", Some("usr/bin")))
+        );
+        // BusyBox padding + old year + hidden dir
+        assert_eq!(
+            parse_ls_long_line("drwxr-xr-x    3 root     root          4096 Jul 25  2025 .config"),
+            Some(expected("drwxr-xr-x", "3", 4096, "Jul 25  2025", ".config", None))
+        );
+        // Regular file whose name contains " -> " must not be truncated
+        assert_eq!(
+            parse_ls_long_line("-rw-r--r--   1 root root         12 Dec 27 12:00 notes -> todo.txt"),
+            Some(expected("-rw-r--r--", "1", 12, "Dec 27 12:00", "notes -> todo.txt", None))
+        );
+        // Multiple consecutive spaces inside filename are preserved verbatim
+        assert_eq!(
+            parse_ls_long_line("-rw-r--r--   1 root root         12 Dec 27 12:00 2024  home"),
+            Some(expected("-rw-r--r--", "1", 12, "Dec 27 12:00", "2024  home", None))
+        );
+        assert_eq!(parse_ls_long_line("total 8388688"), None);
+        assert_eq!(
+            parse_ls_long_line("drwxr-xr-x  18 root root 4096 Aug  9 15:04 ."),
+            None
+        );
+        assert_eq!(
+            parse_ls_long_line("drwxr-xr-x  18 root root 4096 Aug  9 15:04 .."),
+            None
+        );
+    }
 }
