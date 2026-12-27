@@ -1,15 +1,23 @@
+use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
+use tokio::sync::Notify;
 
 use crate::session::ConsoleSession;
+
+const SERIAL_RING_MAX_BYTES: usize = 2 * 1024 * 1024; // 2 MiB ring buffer
 
 pub struct SerialSession {
     target: String,
     port: Option<Arc<StdMutex<Box<dyn SerialPort>>>>,
+    rx_buf: Arc<StdMutex<VecDeque<u8>>>,
+    rx_notify: Arc<Notify>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 impl SerialSession {
@@ -55,13 +63,52 @@ impl SerialSession {
             .parity(par)
             .stop_bits(sb)
             .flow_control(fc)
-            .timeout(Duration::from_millis(100))
+            .timeout(Duration::from_millis(50))
             .open()
             .map_err(|e| format!("Failed to open serial port '{}': {}", path, e))?;
+
+        let mut reader_port = port
+            .try_clone()
+            .map_err(|e| format!("Failed to clone serial port for background reader: {}", e))?;
+        let _ = reader_port.set_timeout(Duration::from_millis(40));
+
+        let rx_buf = Arc::new(StdMutex::new(VecDeque::with_capacity(8192)));
+        let rx_notify = Arc::new(Notify::new());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let buf_clone = rx_buf.clone();
+        let notify_clone = rx_notify.clone();
+        let stop_clone = stop_flag.clone();
+
+        // Dedicated background reader thread so bootlogs never overflow OS serial buffers
+        std::thread::spawn(move || {
+            let mut tmp = [0u8; 4096];
+            while !stop_clone.load(Ordering::Relaxed) {
+                match reader_port.read(&mut tmp) {
+                    Ok(0) => continue,
+                    Ok(n) => {
+                        if let Ok(mut q) = buf_clone.lock() {
+                            for &b in &tmp[..n] {
+                                if q.len() >= SERIAL_RING_MAX_BYTES {
+                                    q.pop_front();
+                                }
+                                q.push_back(b);
+                            }
+                        }
+                        notify_clone.notify_waiters();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                    Err(_) => break,
+                }
+            }
+        });
 
         Ok(Self {
             target,
             port: Some(Arc::new(StdMutex::new(port))),
+            rx_buf,
+            rx_notify,
+            stop_flag,
         })
     }
 }
@@ -92,54 +139,51 @@ impl ConsoleSession for SerialSession {
     }
 
     async fn read(&mut self, timeout_ms: u64) -> Result<Vec<u8>, String> {
-        let port_arc = self
-            .port
-            .clone()
-            .ok_or_else(|| format!("Serial session '{}' is closed", self.target))?;
+        if self.port.is_none() {
+            return Err(format!("Serial session '{}' is closed", self.target));
+        }
 
-        tokio::task::spawn_blocking(move || {
-            let mut guard = port_arc
-                .lock()
-                .map_err(|_| "Serial port mutex poisoned".to_string())?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+        let mut out = Vec::new();
 
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
-            let mut out = Vec::new();
-            let mut buf = [0u8; 4096];
-
-            loop {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let rem = deadline.saturating_duration_since(now);
-                let slice_timeout = if out.is_empty() {
-                    rem.min(Duration::from_millis(100))
-                } else {
-                    rem.min(Duration::from_millis(50))
-                };
-                guard
-                    .set_timeout(slice_timeout)
-                    .map_err(|e| format!("Serial set_timeout error: {}", e))?;
-
-                match guard.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => out.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                        if !out.is_empty() {
-                            break;
-                        }
-                    }
-                    Err(e) => return Err(format!("Serial read error: {}", e)),
+        loop {
+            {
+                let mut q = self
+                    .rx_buf
+                    .lock()
+                    .map_err(|_| "Serial rx_buf mutex poisoned".to_string())?;
+                if !q.is_empty() {
+                    out.extend(q.drain(..));
                 }
             }
 
-            Ok(out)
-        })
-        .await
-        .map_err(|e| format!("Serial read task panicked: {}", e))?
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if !out.is_empty() {
+                // Brief settle window to coalesce burst bytes
+                let settle = deadline.saturating_duration_since(now).min(Duration::from_millis(25));
+                let _ = tokio::time::timeout(settle, self.rx_notify.notified()).await;
+                let mut q = self
+                    .rx_buf
+                    .lock()
+                    .map_err(|_| "Serial rx_buf mutex poisoned".to_string())?;
+                if !q.is_empty() {
+                    out.extend(q.drain(..));
+                }
+                break;
+            }
+
+            let rem = deadline.saturating_duration_since(now);
+            let _ = tokio::time::timeout(rem, self.rx_notify.notified()).await;
+        }
+
+        Ok(out)
     }
 
     async fn close(&mut self) -> Result<(), String> {
+        self.stop_flag.store(true, Ordering::Relaxed);
         self.port.take();
         Ok(())
     }
@@ -150,6 +194,76 @@ impl ConsoleSession for SerialSession {
 
     fn target(&self) -> &str {
         &self.target
+    }
+
+    async fn set_dtr_rts(&mut self, dtr: Option<bool>, rts: Option<bool>) -> Result<(), String> {
+        let port_arc = self
+            .port
+            .clone()
+            .ok_or_else(|| format!("Serial session '{}' is closed", self.target))?;
+        tokio::task::spawn_blocking(move || {
+            let mut guard = port_arc
+                .lock()
+                .map_err(|_| "Serial port mutex poisoned".to_string())?;
+            if let Some(level) = dtr {
+                guard
+                    .write_data_terminal_ready(level)
+                    .map_err(|e| format!("Failed to set DTR={}: {}", level, e))?;
+            }
+            if let Some(level) = rts {
+                guard
+                    .write_request_to_send(level)
+                    .map_err(|e| format!("Failed to set RTS={}: {}", level, e))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Serial DTR/RTS task panicked: {}", e))?
+    }
+
+    async fn send_break(&mut self, duration_ms: u64) -> Result<(), String> {
+        let port_arc = self
+            .port
+            .clone()
+            .ok_or_else(|| format!("Serial session '{}' is closed", self.target))?;
+        let ms = duration_ms.clamp(10, 5000);
+        tokio::task::spawn_blocking(move || {
+            let guard = port_arc
+                .lock()
+                .map_err(|_| "Serial port mutex poisoned".to_string())?;
+            guard
+                .set_break()
+                .map_err(|e| format!("Failed to assert BREAK: {}", e))?;
+            std::thread::sleep(Duration::from_millis(ms));
+            guard
+                .clear_break()
+                .map_err(|e| format!("Failed to clear BREAK: {}", e))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Serial break task panicked: {}", e))?
+    }
+
+    async fn set_baud_rate(&mut self, baud: u32) -> Result<(), String> {
+        let port_arc = self
+            .port
+            .clone()
+            .ok_or_else(|| format!("Serial session '{}' is closed", self.target))?;
+        let ok = tokio::task::spawn_blocking(move || {
+            let mut guard = port_arc
+                .lock()
+                .map_err(|_| "Serial port mutex poisoned".to_string())?;
+            guard
+                .set_baud_rate(baud)
+                .map_err(|e| format!("Failed to set baud rate {}: {}", baud, e))
+        })
+        .await
+        .map_err(|e| format!("Serial baud task panicked: {}", e))?;
+        ok?;
+        if let Some((path, _)) = self.target.rsplit_once('@') {
+            self.target = format!("{}@{}", path, baud);
+        }
+        Ok(())
     }
 }
 

@@ -1,3 +1,7 @@
 /target/
+/target-next/
+/console_archives/
+/exports/
+profiles.json
 **/*.rs.bk
 .DS_Store

@@ -1,0 +1,1119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Remote Console MCP — 会话监控与控制台</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-panel: #161b22;
+      --bg-elev: #1f2630;
+      --border: #30363d;
+      --text: #e6edf3;
+      --text-muted: #8b949e;
+      --accent: #58a6ff;
+      --ai: #a371f7;
+      --human: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      font-size: 13px;
+    }
+    .app {
+      display: grid;
+      grid-template-columns: 300px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .sidebar {
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .sidebar-header {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .brand {
+      font-weight: 600;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--human);
+      display: inline-block;
+    }
+    .session-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+    }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      margin: 10px 6px 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .session-item {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      margin-bottom: 6px;
+      background: rgba(255,255,255,0.02);
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .session-item:hover {
+      background: var(--bg-elev);
+    }
+    .session-item.active {
+      background: var(--bg-elev);
+      border-color: var(--accent);
+    }
+    .session-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .session-id {
+      font-family: var(--mono);
+      font-weight: 600;
+      font-size: 12px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .badge {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      flex-shrink: 0;
+    }
+    .badge-ssh { background: rgba(88,166,255,0.18); color: #79c0ff; }
+    .badge-telnet { background: rgba(210,153,34,0.18); color: #e3b341; }
+    .badge-serial { background: rgba(63,185,80,0.18); color: #56d364; }
+    .badge-tcp { background: rgba(163,113,247,0.18); color: #d2a8ff; }
+    .badge-process { background: rgba(247,129,102,0.18); color: #ffa657; }
+    .badge-ingest { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+    .badge-closed { background: rgba(139,148,158,0.18); color: var(--text-muted); }
+    .session-meta {
+      color: var(--text-muted);
+      font-size: 11px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .session-target {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+    }
+    .main {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .topbar {
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-panel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .topbar-title {
+      font-family: var(--mono);
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .topbar-sub {
+      color: var(--text-muted);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button, select, input {
+      background: var(--bg-elev);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      outline: none;
+    }
+    button {
+      cursor: pointer;
+      font-weight: 500;
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: #1f6feb;
+      border-color: #388bfd;
+      color: #fff;
+    }
+    button.danger {
+      color: #ff7b72;
+      border-color: rgba(248,81,73,0.4);
+    }
+    button.danger:hover:not(:disabled) {
+      background: rgba(248,81,73,0.15);
+      border-color: var(--err);
+    }
+    .filterbar {
+      padding: 8px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pill-group {
+      display: flex;
+      gap: 4px;
+    }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+    .pill.active {
+      background: var(--bg-elev);
+      color: var(--text);
+      border-color: var(--accent);
+    }
+    .search-input {
+      flex: 1;
+      min-width: 180px;
+      max-width: 320px;
+    }
+    .events-pane {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .empty-state {
+      margin: auto;
+      text-align: center;
+      color: var(--text-muted);
+      max-width: 420px;
+      line-height: 1.6;
+    }
+    .event-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg-panel);
+      overflow: hidden;
+    }
+    .event-card.actor-ai.dir-in {
+      border-left: 3px solid var(--ai);
+    }
+    .event-card.actor-human.dir-in {
+      border-left: 3px solid var(--human);
+    }
+    .event-card.kind-error {
+      border-left: 3px solid var(--err);
+    }
+    .event-header {
+      padding: 6px 10px;
+      background: rgba(255,255,255,0.02);
+      border-bottom: 1px solid rgba(48,54,61,0.6);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+    }
+    .event-tags {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .tag-actor {
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      text-transform: uppercase;
+    }
+    .tag-ai { background: rgba(163,113,247,0.2); color: #d2a8ff; }
+    .tag-human { background: rgba(63,185,80,0.2); color: #7ee787; }
+    .tag-system { background: rgba(139,148,158,0.2); color: #c9d1d9; }
+    .tag-dir {
+      font-family: var(--mono);
+      color: var(--text-muted);
+    }
+    .event-time {
+      font-family: var(--mono);
+      color: var(--text-muted);
+    }
+    .event-body {
+      margin: 0;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      color: var(--text);
+    }
+    .control-bar {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-panel);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .control-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .cmd-input {
+      flex: 1;
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 8px 12px;
+    }
+    .control-opts {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      color: var(--text-muted);
+      font-size: 11px;
+      flex-wrap: wrap;
+    }
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      user-select: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="dot"></span>
+          <span>Remote Console MCP</span>
+        </div>
+        <button id="refreshBtn" title="刷新会话列表">刷新</button>
+      </div>
+      <div class="session-list" id="sessionList"></div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="topbar-title" id="currentTitle">未选择会话</span>
+          <span class="topbar-sub" id="currentTarget"></span>
+        </div>
+        <div class="topbar-actions">
+          <label class="checkbox-label" title="定时读取终端缓冲输出，观察AI或远端主动输出">
+            <input type="checkbox" id="autoPollToggle" />
+            <span>自动轮询输出</span>
+          </label>
+          <button id="readNowBtn" disabled>读取输出</button>
+          <button id="fsBtn" disabled title="浏览与编辑远端文件 (仅 SSH)">远端文件</button>
+          <button id="exportLogBtn" disabled>导出 .log</button>
+          <button id="alertsBtn" title="查看关键字告警">告警 (<span id="alertCount">0</span>)</button>
+          <button id="closeSessBtn" class="danger" disabled>关闭会话</button>
+        </div>
+      </header>
+
+      <div class="filterbar">
+        <div class="pill-group" id="actorFilters">
+          <button class="pill active" data-actor="all">全部</button>
+          <button class="pill" data-actor="ai">AI 操作</button>
+          <button class="pill" data-actor="human">人工操作</button>
+          <button class="pill" data-actor="in">仅发送指令</button>
+        </div>
+        <input class="search-input" id="searchInput" type="text" placeholder="搜索命令或输出内容..." />
+        <label class="checkbox-label">
+          <input type="checkbox" id="stripAnsiToggle" checked />
+          <span>过滤 ANSI 转义符</span>
+        </label>
+        <label>编码:
+          <select id="encodingSelect">
+            <option value="utf-8">UTF-8</option>
+            <option value="gbk">GBK</option>
+            <option value="gb18030">GB18030</option>
+            <option value="big5">Big5</option>
+            <option value="shift_jis">Shift_JIS</option>
+            <option value="windows-1252">Latin-1</option>
+          </select>
+        </label>
+        <label>清屏:
+          <select id="clearModeSelect">
+            <option value="divider">标记分割线</option>
+            <option value="follow">跟随清屏</option>
+          </select>
+        </label>
+        <button id="copyAllBtn" title="复制当前显示的全部消息">复制全部</button>
+        <input id="watcherInput" type="text" placeholder="添加告警词(如 Kernel panic)" style="width:150px;" />
+        <button id="addWatcherBtn">+ 监控</button>
+      </div>
+
+      <section class="events-pane" id="eventsPane">
+        <div class="empty-state">
+          <h3>选择左侧会话开始观察或操控</h3>
+          <p>当 AI 通过 MCP 调用 <code>ssh_connect</code> / <code>telnet_connect</code> / <code>serial_connect</code> 建立连接后，会话会实时出现在左侧列表中。你可以查看 AI 发送的每一条指令、终端输出，以及直接向终端发送命令。</p>
+        </div>
+      </section>
+
+      <section id="fsModal" style="display:none;position:fixed;inset:48px;background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;z-index:50;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px rgba(0,0,0,0.6);">
+        <div style="padding:10px 14px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;">
+          <strong id="fsOsBadge">远端文件</strong>
+          <input id="fsPathInput" type="text" placeholder="输入路径 (支持 / 和 \ 自动转换)..." style="flex:1;font-family:var(--mono);" />
+          <button id="fsUpBtn">上级</button>
+          <button id="fsGoBtn" class="primary">跳转</button>
+          <button id="fsCloseBtn">关闭</button>
+        </div>
+        <div style="flex:1;display:grid;grid-template-columns:300px 1fr;overflow:hidden;">
+          <div id="fsList" style="border-right:1px solid var(--border);overflow-y:auto;padding:8px;"></div>
+          <div style="display:flex;flex-direction:column;overflow:hidden;padding:10px;gap:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span id="fsFileTitle" style="font-family:var(--mono);color:var(--text-muted);">未选择文件</span>
+              <button id="fsSaveBtn" class="primary" disabled>保存修改</button>
+            </div>
+            <textarea id="fsEditor" style="flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:10px;font-family:var(--mono);font-size:12px;resize:none;"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <footer class="control-bar">
+        <div class="control-row">
+          <input class="cmd-input" id="cmdInput" type="text" placeholder="输入要发送到终端的命令（Enter 发送）..." disabled />
+          <button class="primary" id="sendBtn" disabled>发送</button>
+          <button id="ctrlCBtn" disabled title="发送 Ctrl+C (0x03)">Ctrl+C</button>
+        </div>
+        <div class="control-opts">
+          <div style="display:flex;gap:12px;align-items:center;">
+            <label class="checkbox-label">
+              <input type="checkbox" id="appendNlToggle" checked />
+              <span>末尾追加换行</span>
+            </label>
+            <label>换行符:
+              <select id="nlStyle">
+                <option value="lf">LF (\n)</option>
+                <option value="crlf">CRLF (\r\n)</option>
+                <option value="cr">CR (\r)</option>
+              </select>
+            </label>
+            <label>等待回显(ms):
+              <input type="number" id="waitMsInput" value="500" min="0" max="10000" style="width:75px;" />
+            </label>
+          </div>
+          <span id="statusText">就绪</span>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    const state = {
+      activeSessions: [],
+      closedSessions: [],
+      profiles: [],
+      archives: [],
+      alerts: [],
+      selectedId: null,
+      selectedStatus: null,
+      selectedArchiveId: null,
+      events: [],
+      filter: 'all',
+      search: '',
+      stripAnsi: true,
+      encoding: 'utf-8',
+      clearMode: 'divider',
+      eventSource: null,
+      autoPollTimer: null,
+    };
+
+    const el = {
+      sessionList: document.getElementById('sessionList'),
+      currentTitle: document.getElementById('currentTitle'),
+      currentTarget: document.getElementById('currentTarget'),
+      eventsPane: document.getElementById('eventsPane'),
+      cmdInput: document.getElementById('cmdInput'),
+      sendBtn: document.getElementById('sendBtn'),
+      ctrlCBtn: document.getElementById('ctrlCBtn'),
+      readNowBtn: document.getElementById('readNowBtn'),
+      fsBtn: document.getElementById('fsBtn'),
+      fsModal: document.getElementById('fsModal'),
+      fsOsBadge: document.getElementById('fsOsBadge'),
+      fsPathInput: document.getElementById('fsPathInput'),
+      fsUpBtn: document.getElementById('fsUpBtn'),
+      fsGoBtn: document.getElementById('fsGoBtn'),
+      fsCloseBtn: document.getElementById('fsCloseBtn'),
+      fsList: document.getElementById('fsList'),
+      fsFileTitle: document.getElementById('fsFileTitle'),
+      fsEditor: document.getElementById('fsEditor'),
+      fsSaveBtn: document.getElementById('fsSaveBtn'),
+      exportLogBtn: document.getElementById('exportLogBtn'),
+      alertsBtn: document.getElementById('alertsBtn'),
+      alertCount: document.getElementById('alertCount'),
+      watcherInput: document.getElementById('watcherInput'),
+      addWatcherBtn: document.getElementById('addWatcherBtn'),
+      closeSessBtn: document.getElementById('closeSessBtn'),
+      refreshBtn: document.getElementById('refreshBtn'),
+      autoPollToggle: document.getElementById('autoPollToggle'),
+      appendNlToggle: document.getElementById('appendNlToggle'),
+      nlStyle: document.getElementById('nlStyle'),
+      waitMsInput: document.getElementById('waitMsInput'),
+      searchInput: document.getElementById('searchInput'),
+      stripAnsiToggle: document.getElementById('stripAnsiToggle'),
+      encodingSelect: document.getElementById('encodingSelect'),
+      clearModeSelect: document.getElementById('clearModeSelect'),
+      copyAllBtn: document.getElementById('copyAllBtn'),
+      actorFilters: document.getElementById('actorFilters'),
+      statusText: document.getElementById('statusText'),
+    };
+
+    function decodeEventText(ev) {
+      if (ev.raw_hex && !(ev.kind === 'send' && ev.content.startsWith('[HEX]'))) {
+        try {
+          const hex = ev.raw_hex;
+          const bytes = new Uint8Array(hex.length / 2);
+          for (let i = 0; i < bytes.length; i++) {
+            bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+          }
+          return new TextDecoder(state.encoding).decode(bytes);
+        } catch {}
+      }
+      return ev.content;
+    }
+
+    function hasClearScreen(str) {
+      return /\x1b\[[23]J|\x1bc/.test(str);
+    }
+
+    function cleanAnsi(str) {
+      let out = str;
+      if (state.clearMode === 'follow') {
+        const m = out.match(/.*(?:\x1b\[[23]J|\x1bc)([\s\S]*)$/);
+        if (m) out = m[1];
+      } else if (state.clearMode === 'divider') {
+        out = out.replace(/\x1b\[[23]J|\x1bc/g, '\n──── [终端清屏 / 重绘] ────\n');
+      }
+      out = out.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (state.stripAnsi) {
+        out = out
+          .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+          .replace(/\x1b\][^\x07]*\x07/g, '')
+          .replace(/\x1b./g, '');
+      }
+      return out.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+    }
+
+    function fmtTime(iso) {
+      try {
+        const d = new Date(iso);
+        return d.toLocaleTimeString('zh-CN', { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+      } catch {
+        return iso;
+      }
+    }
+
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    async function fetchSessions() {
+      try {
+        const [sessRes, profRes, archRes, alertRes] = await Promise.all([
+          fetch('/api/sessions'),
+          fetch('/api/profiles'),
+          fetch('/api/archives'),
+          fetch('/api/alerts'),
+        ]);
+        if (sessRes.ok) {
+          const data = await sessRes.json();
+          state.activeSessions = data.active || [];
+          state.closedSessions = data.closed || [];
+        }
+        if (profRes.ok) {
+          const p = await profRes.json();
+          state.profiles = p.profiles || [];
+        }
+        if (archRes.ok) {
+          const a = await archRes.json();
+          state.archives = a.archives || [];
+        }
+        if (alertRes.ok) {
+          const al = await alertRes.json();
+          state.alerts = al.alerts || [];
+          el.alertCount.textContent = String(state.alerts.length);
+          el.alertsBtn.style.borderColor = state.alerts.length > 0 ? 'var(--err)' : 'var(--border)';
+        }
+        renderSessionList();
+
+        if (state.selectedId && !state.selectedArchiveId) {
+          const active = state.activeSessions.find(s => s.session_id === state.selectedId);
+          const closed = state.closedSessions.find(s => s.session_id === state.selectedId);
+          const newStatus = active ? 'active' : (closed ? 'closed' : null);
+          if (newStatus && newStatus !== state.selectedStatus) {
+            state.selectedStatus = newStatus;
+            updateControls();
+          }
+        }
+      } catch (err) {
+        console.error('fetchSessions error:', err);
+      }
+    }
+
+    function renderSessionList() {
+      let html = '';
+      html += `<div class="section-title"><span>活动会话 (${state.activeSessions.length})</span></div>`;
+      if (state.activeSessions.length === 0) {
+        html += `<div style="color:var(--text-muted);font-size:12px;padding:6px 8px;">暂无活动会话</div>`;
+      } else {
+        for (const s of state.activeSessions) {
+          html += renderSessionItem(s, false);
+        }
+      }
+
+      if (state.closedSessions.length > 0) {
+        html += `<div class="section-title" style="margin-top:16px;"><span>历史会话 (${state.closedSessions.length})</span></div>`;
+        for (const s of state.closedSessions) {
+          html += renderSessionItem(s, true);
+        }
+      }
+
+      if (state.profiles.length > 0) {
+        html += `<div class="section-title" style="margin-top:16px;"><span>设备预设 (${state.profiles.length})</span></div>`;
+        for (const p of state.profiles) {
+          html += `
+            <div class="session-item profile-item" data-profile="${escapeHtml(p.name)}">
+              <div class="session-top">
+                <span class="session-id">${escapeHtml(p.name)}</span>
+                <button class="pill connect-profile-btn" data-profile="${escapeHtml(p.name)}" style="padding:2px 8px;">连接</button>
+              </div>
+              <div class="session-meta">
+                <span>${escapeHtml(p.session_type.toUpperCase())}</span>
+                <span class="session-target">${escapeHtml(p.description || p.path || p.host || p.command || '')}</span>
+              </div>
+            </div>
+          `;
+        }
+      }
+
+      if (state.archives.length > 0) {
+        html += `<div class="section-title" style="margin-top:16px;"><span>压缩归档 (${state.archives.length})</span></div>`;
+        for (const a of state.archives.slice().reverse()) {
+          const isSel = state.selectedArchiveId === a.archive_id;
+          html += `
+            <div class="session-item archive-item ${isSel ? 'active' : ''}" data-archive="${escapeHtml(a.archive_id)}">
+              <div class="session-top">
+                <span class="session-id">${escapeHtml(a.session_id)}</span>
+                <span class="badge badge-closed">${a.event_count} 条</span>
+              </div>
+              <div class="session-meta">
+                <span class="session-target">${escapeHtml(a.archive_id)}</span>
+                <span>${Math.max(1, Math.round(a.compressed_bytes / 1024))} KB</span>
+              </div>
+            </div>
+          `;
+        }
+      }
+
+      el.sessionList.innerHTML = html;
+
+      el.sessionList.querySelectorAll('.session-item[data-id]').forEach(node => {
+        node.addEventListener('click', () => {
+          selectSession(node.dataset.id, node.dataset.status);
+        });
+      });
+
+      el.sessionList.querySelectorAll('.connect-profile-btn').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const name = btn.dataset.profile;
+          el.statusText.textContent = `正在连接预设 ${name}...`;
+          const res = await fetch(`/api/profiles/${encodeURIComponent(name)}/connect`, { method: 'POST' });
+          const body = await res.json();
+          if (res.ok) {
+            await fetchSessions();
+            await selectSession(body.session_id, 'active');
+          } else {
+            el.statusText.textContent = '连接失败: ' + (body.error || res.status);
+          }
+        });
+      });
+
+      el.sessionList.querySelectorAll('.archive-item').forEach(node => {
+        node.addEventListener('click', () => {
+          selectArchive(node.dataset.archive);
+        });
+      });
+    }
+
+    function renderSessionItem(s, isClosed) {
+      const isSelected = s.session_id === state.selectedId && s.status === state.selectedStatus;
+      const typeClass = `badge-${s.session_type}`;
+      return `
+        <div class="session-item ${isSelected ? 'active' : ''}" data-id="${escapeHtml(s.session_id)}" data-status="${s.status}">
+          <div class="session-top">
+            <span class="session-id">${escapeHtml(s.session_id)}</span>
+            <span class="badge ${isClosed ? 'badge-closed' : typeClass}">${escapeHtml(s.session_type)}${isClosed ? ' · 已关闭' : ''}</span>
+          </div>
+          <div class="session-meta">
+            <span class="session-target" title="${escapeHtml(s.target)}">${escapeHtml(s.target)}</span>
+            <span>${s.event_count} 条</span>
+          </div>
+        </div>
+      `;
+    }
+
+    async function selectSession(id, status) {
+      state.selectedId = id;
+      state.selectedStatus = status;
+      state.selectedArchiveId = null;
+      renderSessionList();
+      updateControls();
+
+      if (state.eventSource) {
+        state.eventSource.close();
+        state.eventSource = null;
+      }
+
+      const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/history?limit=500`);
+      if (!res.ok) {
+        el.statusText.textContent = '加载会话历史失败';
+        return;
+      }
+      const data = await res.json();
+      state.events = data.events || [];
+      state.selectedStatus = data.status;
+      el.currentTitle.textContent = `${data.session_id} (${data.session_type.toUpperCase()})`;
+      el.currentTarget.textContent = `${data.target} · ${data.status === 'active' ? '运行中' : '已关闭'}`;
+      updateControls();
+      renderEvents(true);
+
+      if (data.status === 'active') {
+        const es = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events`);
+        es.addEventListener('session_event', (msg) => {
+          try {
+            const ev = JSON.parse(msg.data);
+            if (!state.events.some(e => e.id === ev.id)) {
+              state.events.push(ev);
+              if (state.events.length > 2000) {
+                state.events.shift();
+              }
+              appendEventCard(ev);
+            }
+          } catch {}
+        });
+        state.eventSource = es;
+      }
+    }
+
+    async function selectArchive(archiveId) {
+      state.selectedId = null;
+      state.selectedStatus = 'archive';
+      state.selectedArchiveId = archiveId;
+      if (state.eventSource) {
+        state.eventSource.close();
+        state.eventSource = null;
+      }
+      renderSessionList();
+      updateControls();
+
+      const res = await fetch(`/api/archives/${encodeURIComponent(archiveId)}?limit=500`);
+      if (!res.ok) {
+        el.statusText.textContent = '解压归档失败';
+        return;
+      }
+      const data = await res.json();
+      state.events = data.events || [];
+      el.currentTitle.textContent = `归档: ${archiveId}`;
+      el.currentTarget.textContent = `${data.archive.session_id} (${data.archive.target}) · 共 ${data.total_matching} 条`;
+      renderEvents(false);
+    }
+
+    function updateControls() {
+      const isActive = state.selectedId && state.selectedStatus === 'active';
+      el.cmdInput.disabled = !isActive;
+      el.sendBtn.disabled = !isActive;
+      el.ctrlCBtn.disabled = !isActive;
+      el.readNowBtn.disabled = !isActive;
+      el.fsBtn.disabled = !(isActive && el.currentTitle.textContent.includes('(SSH)'));
+      el.closeSessBtn.disabled = !isActive;
+      el.exportLogBtn.disabled = !(state.selectedId || state.selectedArchiveId);
+    }
+
+    function matchesFilter(ev) {
+      if (state.filter === 'ai' && ev.actor !== 'ai') return false;
+      if (state.filter === 'human' && ev.actor !== 'human') return false;
+      if (state.filter === 'in' && ev.direction !== 'in') return false;
+      const q = state.search.trim().toLowerCase();
+      if (q) {
+        const text = (ev.content + ' ' + ev.kind + ' ' + ev.actor).toLowerCase();
+        if (!text.includes(q)) return false;
+      }
+      return true;
+    }
+
+    function renderEventCardHtml(ev) {
+      const actorLabel = ev.actor === 'ai' ? 'AI' : (ev.actor === 'human' ? '人工' : '系统');
+      const dirLabel = ev.direction === 'in' ? '→ 发送给终端' : (ev.direction === 'out' ? '← 终端输出' : '• 状态');
+      const content = escapeHtml(cleanAnsi(decodeEventText(ev)));
+      return `
+        <div class="event-card actor-${ev.actor} dir-${ev.direction} kind-${ev.kind}">
+          <div class="event-header">
+            <div class="event-tags">
+              <span class="tag-actor tag-${ev.actor}">${actorLabel}</span>
+              <span class="tag-dir">${dirLabel} (${ev.kind})</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="event-time">#${ev.id} · ${fmtTime(ev.timestamp)}</span>
+              <button class="pill copy-ev-btn" data-ev-id="${ev.id}" style="padding:2px 8px;">复制</button>
+            </div>
+          </div>
+          <pre class="event-body">${content}</pre>
+        </div>
+      `;
+    }
+
+    function appendEventCard(ev) {
+      if (!matchesFilter(ev)) return;
+      const pane = el.eventsPane;
+      if (state.clearMode === 'follow' && hasClearScreen(decodeEventText(ev))) {
+        renderEvents(true);
+        return;
+      }
+      const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
+      const empty = pane.querySelector('.empty-state');
+      if (empty) empty.remove();
+      pane.insertAdjacentHTML('beforeend', renderEventCardHtml(ev));
+      while (pane.children.length > 2000) {
+        pane.firstElementChild.remove();
+      }
+      if (nearBottom) {
+        pane.scrollTop = pane.scrollHeight;
+      }
+    }
+
+    function renderEvents(scrollBottom = false) {
+      if (!state.selectedId && !state.selectedArchiveId) return;
+      const pane = el.eventsPane;
+      const nearBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 80;
+
+      let filtered = state.events.filter(matchesFilter);
+      if (state.clearMode === 'follow') {
+        for (let i = filtered.length - 1; i >= 0; i--) {
+          if (hasClearScreen(decodeEventText(filtered[i]))) {
+            filtered = filtered.slice(i);
+            break;
+          }
+        }
+      }
+
+      if (filtered.length === 0) {
+        pane.innerHTML = `<div class="empty-state">当前过滤条件下暂无消息记录。</div>`;
+        return;
+      }
+
+      pane.innerHTML = filtered.map(renderEventCardHtml).join('');
+
+      if (scrollBottom || nearBottom) {
+        pane.scrollTop = pane.scrollHeight;
+      }
+    }
+
+    async function sendCommand(data, isHex = false) {
+      if (!state.selectedId || state.selectedStatus !== 'active') return;
+      el.statusText.textContent = '发送中...';
+      try {
+        const res = await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            data,
+            is_hex: isHex,
+            append_newline: isHex ? false : el.appendNlToggle.checked,
+            newline_style: el.nlStyle.value,
+            encoding: state.encoding,
+            wait_ms: Number(el.waitMsInput.value) || 0,
+          }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          el.statusText.textContent = '发送失败: ' + (body.error || res.status);
+        } else {
+          el.statusText.textContent = `已发送 ${body.bytes_sent} 字节`;
+        }
+      } catch (e) {
+        el.statusText.textContent = '网络错误: ' + e.message;
+      }
+    }
+
+    async function readNow() {
+      if (!state.selectedId || state.selectedStatus !== 'active') return;
+      try {
+        await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/read`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ timeout_ms: 250 }),
+        });
+      } catch {}
+    }
+
+    el.sendBtn.addEventListener('click', () => {
+      const val = el.cmdInput.value;
+      if (!val && !el.appendNlToggle.checked) return;
+      el.cmdInput.value = '';
+      sendCommand(val, false);
+    });
+
+    el.cmdInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        el.sendBtn.click();
+      }
+    });
+
+    el.ctrlCBtn.addEventListener('click', () => sendCommand('03', true));
+    el.readNowBtn.addEventListener('click', readNow);
+    el.refreshBtn.addEventListener('click', fetchSessions);
+
+    el.closeSessBtn.addEventListener('click', async () => {
+      if (!state.selectedId) return;
+      if (!confirm(`确定要关闭会话 ${state.selectedId} 吗？`)) return;
+      await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/close`, { method: 'POST' });
+      await fetchSessions();
+      await selectSession(state.selectedId, 'closed');
+    });
+
+    el.autoPollToggle.addEventListener('change', () => {
+      if (state.autoPollTimer) {
+        clearInterval(state.autoPollTimer);
+        state.autoPollTimer = null;
+      }
+      if (el.autoPollToggle.checked) {
+        state.autoPollTimer = setInterval(readNow, 1500);
+      }
+    });
+
+    el.actorFilters.querySelectorAll('.pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        el.actorFilters.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.filter = btn.dataset.actor;
+        renderEvents(false);
+      });
+    });
+
+    el.searchInput.addEventListener('input', () => {
+      state.search = el.searchInput.value;
+      renderEvents(false);
+    });
+
+    el.stripAnsiToggle.addEventListener('change', () => {
+      state.stripAnsi = el.stripAnsiToggle.checked;
+      renderEvents(false);
+    });
+
+    el.encodingSelect.addEventListener('change', () => {
+      state.encoding = el.encodingSelect.value;
+      renderEvents(false);
+    });
+
+    el.clearModeSelect.addEventListener('change', () => {
+      state.clearMode = el.clearModeSelect.value;
+      renderEvents(true);
+    });
+
+    el.eventsPane.addEventListener('click', (e) => {
+      const btn = e.target.closest('.copy-ev-btn');
+      if (!btn) return;
+      const id = Number(btn.dataset.evId);
+      const ev = state.events.find(item => item.id === id);
+      if (!ev) return;
+      const text = cleanAnsi(decodeEventText(ev));
+      navigator.clipboard.writeText(text).then(() => {
+        el.statusText.textContent = `已复制 #${id} 到剪贴板`;
+      });
+    });
+
+    el.copyAllBtn.addEventListener('click', () => {
+      const text = state.events.filter(matchesFilter).map(ev => {
+        return `[${fmtTime(ev.timestamp)}] ${ev.actor} (${ev.kind}):\n${cleanAnsi(decodeEventText(ev))}`;
+      }).join('\n\n');
+      navigator.clipboard.writeText(text).then(() => {
+        el.statusText.textContent = '已复制全部可见内容到剪贴板';
+      });
+    });
+
+    el.exportLogBtn.addEventListener('click', () => {
+      if (state.selectedArchiveId) {
+        window.open(`/api/archives/${encodeURIComponent(state.selectedArchiveId)}/export`, '_blank');
+      } else if (state.selectedId) {
+        window.open(`/api/sessions/${encodeURIComponent(state.selectedId)}/export`, '_blank');
+      }
+    });
+
+    el.addWatcherBtn.addEventListener('click', async () => {
+      const pat = el.watcherInput.value.trim();
+      if (!pat) return;
+      const res = await fetch('/api/watchers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pattern: pat, is_regex: false, auto_flush: true }),
+      });
+      if (res.ok) {
+        el.watcherInput.value = '';
+        el.statusText.textContent = `已添加告警监控: ${pat}`;
+      }
+    });
+
+    el.alertsBtn.addEventListener('click', () => {
+      if (state.alerts.length === 0) {
+        alert('暂无触发的告警记录');
+        return;
+      }
+      const msg = state.alerts.slice(0, 10).map(a => `[${fmtTime(a.timestamp)}] ${a.session_id} 命中 "${a.pattern}":\n${a.snippet}`).join('\n\n---\n\n');
+      alert(msg);
+    });
+
+    let fsParentPath = null;
+    let fsCurrentFilePath = null;
+
+    async function loadFsDir(path) {
+      if (!state.selectedId) return;
+      el.fsList.innerHTML = '<div style="color:var(--text-muted);padding:8px;">加载中...</div>';
+      const res = await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/fs/list?path=${encodeURIComponent(path || '')}`);
+      const data = await res.json();
+      if (!res.ok) {
+        el.fsList.innerHTML = `<div style="color:var(--err);padding:8px;">${escapeHtml(data.error || '加载失败')}</div>`;
+        return;
+      }
+      el.fsOsBadge.textContent = `远端文件 (${(data.os || 'linux').toUpperCase()})`;
+      el.fsPathInput.value = data.path;
+      fsParentPath = data.parent || null;
+      el.fsUpBtn.disabled = !fsParentPath;
+      el.fsList.innerHTML = (data.entries || []).map(ent => `
+        <div class="session-item fs-entry" data-path="${escapeHtml(ent.path)}" data-dir="${ent.is_dir}">
+          <div class="session-top">
+            <span class="session-id">${ent.is_dir ? '📁' : '📄'} ${escapeHtml(ent.name)}</span>
+            <span style="color:var(--text-muted);font-size:11px;">${ent.is_dir ? '目录' : ent.size + ' B'}</span>
+          </div>
+        </div>
+      `).join('');
+      el.fsList.querySelectorAll('.fs-entry').forEach(node => {
+        node.addEventListener('click', () => {
+          const p = node.dataset.path;
+          if (node.dataset.dir === 'true') loadFsDir(p);
+          else loadFsFile(p);
+        });
+      });
+    }
+
+    async function loadFsFile(path) {
+      if (!state.selectedId) return;
+      el.fsFileTitle.textContent = '读取中...';
+      el.fsSaveBtn.disabled = true;
+      const res = await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/fs/file?path=${encodeURIComponent(path)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        el.fsFileTitle.textContent = '读取失败: ' + (data.error || res.status);
+        return;
+      }
+      fsCurrentFilePath = data.path;
+      el.fsFileTitle.textContent = `${data.path} (${data.size} B${data.truncated ? ', 已截断' : ''})`;
+      el.fsEditor.value = data.content || '';
+      el.fsSaveBtn.disabled = Boolean(data.is_binary || data.truncated);
+    }
+
+    el.fsBtn.addEventListener('click', () => {
+      el.fsModal.style.display = 'flex';
+      loadFsDir(el.fsPathInput.value || '/');
+    });
+    el.fsCloseBtn.addEventListener('click', () => { el.fsModal.style.display = 'none'; });
+    el.fsGoBtn.addEventListener('click', () => loadFsDir(el.fsPathInput.value));
+    el.fsPathInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') loadFsDir(el.fsPathInput.value); });
+    el.fsUpBtn.addEventListener('click', () => { if (fsParentPath) loadFsDir(fsParentPath); });
+    el.fsSaveBtn.addEventListener('click', async () => {
+      if (!state.selectedId || !fsCurrentFilePath) return;
+      const res = await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/fs/file`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: fsCurrentFilePath, content: el.fsEditor.value }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        el.statusText.textContent = `已保存 ${fsCurrentFilePath} (${data.bytes_written} B)`;
+      } else {
+        alert('保存失败: ' + (data.error || res.status));
+      }
+    });
+
+    fetchSessions();
+    setInterval(fetchSessions, 3000);
+  </script>
+</body>
+</html>

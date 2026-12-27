@@ -1,6 +1,8 @@
 mod backends;
 mod mcp;
+mod profiles;
 mod session;
+mod web;
 
 use std::net::SocketAddr;
 
@@ -19,6 +21,7 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use crate::mcp::ConsoleMcpServer;
+use crate::profiles::ProfileStore;
 use crate::session::SessionManager;
 
 #[derive(Parser, Debug)]
@@ -102,10 +105,11 @@ async fn main() {
         .init();
 
     let sessions = SessionManager::new();
+    let profiles = ProfileStore::new();
 
     if cli.stdio {
         info!("Starting remote-console-mcp in stdio mode");
-        let server = ConsoleMcpServer::new(sessions);
+        let server = ConsoleMcpServer::new(sessions, profiles);
         let running = server
             .serve(stdio())
             .await
@@ -117,10 +121,17 @@ async fn main() {
     let ct = CancellationToken::new();
     let config = StreamableHttpServerConfig::default().with_cancellation_token(ct.clone());
     let sessions_for_service = sessions.clone();
+    let profiles_for_service = profiles.clone();
+    let sessions_for_shutdown = sessions.clone();
 
     let service: StreamableHttpService<ConsoleMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
-            move || Ok(ConsoleMcpServer::new(sessions_for_service.clone())),
+            move || {
+                Ok(ConsoleMcpServer::new(
+                    sessions_for_service.clone(),
+                    profiles_for_service.clone(),
+                ))
+            },
             Default::default(),
             config,
         );
@@ -143,6 +154,7 @@ async fn main() {
 
     let router = axum::Router::new()
         .route_service(&path, service)
+        .merge(web::web_router(sessions, profiles))
         .layer(middleware::from_fn_with_state(sec, security_middleware));
 
     let listener = tokio::net::TcpListener::bind(cli.listen)
@@ -159,7 +171,9 @@ async fn main() {
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
-            info!("Shutting down remote-console-mcp");
+            info!("Shutting down remote-console-mcp, flushing session archives...");
+            let flushed = sessions_for_shutdown.flush_all_active_archives().await;
+            info!(flushed_sessions = flushed, "Session archives flushed");
             ct.cancel();
         })
         .await
