@@ -61,6 +61,14 @@ struct Cli {
     /// Run as a Windows Service managed by the SCM
     #[arg(long)]
     service: bool,
+
+    /// Internal flag: run as hot-reloadable worker process
+    #[arg(long, hide = true)]
+    worker: bool,
+
+    /// Disable automatic hot-reload supervisor
+    #[arg(long)]
+    no_hot_reload: bool,
 }
 
 #[derive(Clone)]
@@ -241,6 +249,10 @@ fn main() {
             let _ = running.waiting().await;
             return;
         }
+        if !cli.worker && !cli.no_hot_reload {
+            hot_reload::run_supervisor(cli, None).await;
+            return;
+        }
         serve_http(cli, None).await;
     });
 }
@@ -304,7 +316,11 @@ mod win_service {
             .enable_all()
             .build()
             .expect("Failed to build tokio runtime");
-        rt.block_on(serve_http(cli, Some(stop)));
+        if !cli.worker && !cli.no_hot_reload {
+            rt.block_on(hot_reload::run_supervisor(cli, Some(stop)));
+        } else {
+            rt.block_on(serve_http(cli, Some(stop)));
+        }
 
         let _ = status_handle.set_service_status(service_status(
             ServiceState::Stopped,
@@ -321,5 +337,180 @@ mod win_service {
         let _ = CLI.set(cli);
         service_dispatcher::start(SERVICE_NAME, ffi_service_main)
             .expect("Failed to start Windows service dispatcher");
+    }
+}
+
+mod hot_reload {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+    use tracing::warn;
+
+    fn candidate_paths(self_exe: &Path) -> Vec<PathBuf> {
+        let mut list = vec![self_exe.to_path_buf()];
+        if let Some(dir) = self_exe.parent() {
+            list.push(dir.join("remote-console-mcp.new.exe"));
+            if let Some(target_dir) = dir.parent() {
+                if let Some(repo_dir) = target_dir.parent() {
+                    list.push(repo_dir.join("target_new").join("release").join("remote-console-mcp.exe"));
+                }
+            }
+        }
+        list
+    }
+
+    fn newest_candidate(self_exe: &Path) -> Option<(PathBuf, SystemTime, u64)> {
+        let mut best: Option<(PathBuf, SystemTime, u64)> = None;
+        for p in candidate_paths(self_exe) {
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if meta.is_file() && meta.len() > 0 {
+                    if let Ok(mtime) = meta.modified() {
+                        let replace = match &best {
+                            None => true,
+                            Some((_, bm, _)) => mtime > *bm,
+                        };
+                        if replace {
+                            best = Some((p, mtime, meta.len()));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn cleanup_live_exes(dir: &Path, keep: Option<&Path>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("remote-console-mcp.live.") && name.ends_with(".exe") {
+                        if keep.map_or(true, |k| k != p.as_path()) {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_worker(live_exe: &Path, cli: &Cli) -> std::io::Result<tokio::process::Child> {
+        let mut cmd = tokio::process::Command::new(live_exe);
+        cmd.arg("--worker")
+            .arg("--listen")
+            .arg(cli.listen.to_string())
+            .arg("--path")
+            .arg(&cli.path)
+            .arg("--allowed-origins")
+            .arg(&cli.allowed_origins);
+        if let Some(tok) = &cli.auth_token {
+            cmd.arg("--auth-token").arg(tok);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+        cmd.spawn()
+    }
+
+    pub async fn run_supervisor(cli: Cli, service_stop: Option<CancellationToken>) {
+        let self_exe = std::env::current_exe().expect("Failed to locate current_exe");
+        let exe_dir = self_exe
+            .parent()
+            .expect("Executable has no parent directory")
+            .to_path_buf();
+        cleanup_live_exes(&exe_dir, None);
+
+        let mut seq: u64 = 1;
+        let (init_src, mut current_mtime, mut current_len) =
+            newest_candidate(&self_exe).unwrap_or((self_exe.clone(), SystemTime::UNIX_EPOCH, 0));
+        let mut live_exe = exe_dir.join(format!("remote-console-mcp.live.{}.exe", seq));
+        if let Err(e) = std::fs::copy(&init_src, &live_exe) {
+            warn!(error = %e, "Hot-reload copy failed, falling back to direct serve_http");
+            serve_http(cli, service_stop).await;
+            return;
+        }
+        info!(source = %init_src.display(), live = %live_exe.display(), "Starting hot-reloadable worker");
+        let mut child = match spawn_worker(&live_exe, &cli) {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "Worker spawn failed, falling back to direct serve_http");
+                serve_http(cli, service_stop).await;
+                return;
+            }
+        };
+
+        let mut pending: Option<(PathBuf, SystemTime, u64)> = None;
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                _ = async {
+                    match &service_stop {
+                        Some(stop) => stop.cancelled().await,
+                        None => {
+                            let _ = tokio::signal::ctrl_c().await;
+                        }
+                    }
+                } => {
+                    info!("Supervisor shutting down worker...");
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    cleanup_live_exes(&exe_dir, None);
+                    break;
+                }
+                status = child.wait() => {
+                    warn!(?status, "Worker exited unexpectedly; restarting in 1s");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    match spawn_worker(&live_exe, &cli) {
+                        Ok(c) => child = c,
+                        Err(e) => {
+                            warn!(error = %e, "Worker respawn failed");
+                            break;
+                        }
+                    }
+                }
+                _ = interval.tick() => {
+                    if let Some((cand_path, cand_mtime, cand_len)) = newest_candidate(&self_exe) {
+                        if cand_mtime > current_mtime {
+                            match &pending {
+                                Some((pp, pm, pl)) if *pp == cand_path && *pm == cand_mtime && *pl == cand_len => {
+                                    seq += 1;
+                                    let next_live = exe_dir.join(format!("remote-console-mcp.live.{}.exe", seq));
+                                    if let Err(e) = std::fs::copy(&cand_path, &next_live) {
+                                        warn!(error = %e, path = %cand_path.display(), "Failed to stage new worker binary");
+                                        pending = None;
+                                        continue;
+                                    }
+                                    info!(new_source = %cand_path.display(), "Detected newer binary; hot-restarting worker...");
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    match spawn_worker(&next_live, &cli) {
+                                        Ok(new_child) => {
+                                            child = new_child;
+                                            let old_live = live_exe;
+                                            live_exe = next_live;
+                                            current_mtime = cand_mtime;
+                                            current_len = cand_len;
+                                            let _ = std::fs::remove_file(&old_live);
+                                            cleanup_live_exes(&exe_dir, Some(&live_exe));
+                                            info!(live = %live_exe.display(), "Hot-restart complete");
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, "Failed to spawn new worker; keeping old binary");
+                                            let _ = std::fs::remove_file(&next_live);
+                                        }
+                                    }
+                                    pending = None;
+                                }
+                                _ => {
+                                    pending = Some((cand_path, cand_mtime, cand_len));
+                                }
+                            }
+                        } else if cand_len != current_len && cand_mtime == current_mtime {
+                            pending = Some((cand_path, cand_mtime, cand_len));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
