@@ -431,7 +431,7 @@
       <div class="filterbar">
         <div class="pill-group" id="viewModeSwitch">
           <button class="pill active" data-view="cards" title="经过压缩与归档的 AI 消息流">消息流 (AI)</button>
-          <button class="pill" data-view="spectator" title="原始终端实时旁观（不记录历史、像真实终端原地刷新）">旁观终端 (只读)</button>
+          <button class="pill" data-view="spectator" title="实时 2D 终端视图，支持点击聚焦后直接键盘交互（Esc / 方向键 / Ctrl+C / vim）">终端模式</button>
         </div>
         <div class="pill-group" id="actorFilters">
           <button class="pill active" data-actor="all">全部</button>
@@ -472,7 +472,7 @@
         </div>
       </section>
 
-      <pre id="spectatorPane" style="display:none;flex:1;margin:0;padding:14px 16px;background:#0a0e14;color:#d6deeb;font-family:var(--mono);font-size:12.5px;line-height:1.45;overflow:auto;white-space:pre-wrap;word-break:break-word;border-top:1px solid var(--border);"></pre>
+      <pre id="spectatorPane" tabindex="0" title="点击此处聚焦后可直接键盘输入（支持 Esc、方向键、Ctrl+C、vim）" style="display:none;flex:1;margin:0;padding:14px 16px;background:#0a0e14;color:#d6deeb;font-family:var(--mono);font-size:12.5px;line-height:1.45;overflow:auto;white-space:pre-wrap;word-break:break-word;border-top:1px solid var(--border);outline:none;"></pre>
 
       <button id="jumpLatestBtn" class="jump-latest-btn" style="display:none;" title="跳转到最新消息">↓ 有新消息</button>
 
@@ -1171,7 +1171,12 @@
       },
     };
 
+    let tmuxScreenTimer = null;
     function disconnectSpectator() {
+      if (tmuxScreenTimer) {
+        clearInterval(tmuxScreenTimer);
+        tmuxScreenTimer = null;
+      }
       if (state.spectatorSource) {
         state.spectatorSource.close();
         state.spectatorSource = null;
@@ -1181,7 +1186,24 @@
     function connectSpectator(id) {
       disconnectSpectator();
       if (!id || state.selectedStatus !== 'active') {
-        el.spectatorPane.textContent = '(当前未选中运行中的会话，旁观终端仅支持活跃会话)';
+        el.spectatorPane.textContent = '(当前未选中运行中的会话，终端模式仅支持活跃会话)';
+        return;
+      }
+      if (el.currentTitle.textContent.includes('(TMUX)')) {
+        const pullScreen = async () => {
+          if (state.selectedId !== id || state.viewMode !== 'spectator') return;
+          try {
+            const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/screen`);
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data.supported) {
+              el.spectatorPane.textContent = data.screen || '(空画布)';
+            }
+          } catch {}
+        };
+        el.spectatorPane.textContent = '正在加载 TMUX 2D 终端画布（点击此处可直接键盘操作 vim/Esc/方向键）...';
+        pullScreen();
+        tmuxScreenTimer = setInterval(pullScreen, 450);
         return;
       }
       vtScreen.reset();
@@ -2122,6 +2144,58 @@
         await selectTmuxWindow(`${sessName}:${paneName}`);
       }
     });
+
+    el.spectatorPane.addEventListener('keydown', async (e) => {
+      if (!state.selectedId || state.selectedStatus !== 'active' || state.viewMode !== 'spectator') return;
+      let seq = null;
+      if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
+        const code = e.key.toLowerCase().charCodeAt(0);
+        if (code >= 97 && code <= 122) {
+          seq = String.fromCharCode(code - 96);
+        }
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const keyMap = {
+          Escape: '\x1b',
+          Enter: '\r',
+          Backspace: '\x7f',
+          Tab: '\t',
+          ArrowUp: '\x1b[A',
+          ArrowDown: '\x1b[B',
+          ArrowRight: '\x1b[C',
+          ArrowLeft: '\x1b[D',
+          Home: '\x1b[H',
+          End: '\x1b[F',
+          PageUp: '\x1b[5~',
+          PageDown: '\x1b[6~',
+          Delete: '\x1b[3~',
+        };
+        if (keyMap[e.key] !== undefined) {
+          seq = keyMap[e.key];
+        } else if (e.key.length === 1) {
+          seq = e.key;
+        }
+      }
+      if (seq === null) return;
+      e.preventDefault();
+      await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: seq, append_newline: false }),
+      });
+      if (el.currentTitle.textContent.includes('(TMUX)')) {
+        setTimeout(async () => {
+          try {
+            const res = await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/screen`);
+            if (res.ok) {
+              const data = await res.json();
+              if (data.supported) el.spectatorPane.textContent = data.screen || '(空画布)';
+            }
+          } catch {}
+        }, 80);
+      }
+    });
+
+    el.spectatorPane.addEventListener('click', () => el.spectatorPane.focus());
 
     fetchSessions();
     setInterval(fetchSessions, 3000);

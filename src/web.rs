@@ -62,6 +62,7 @@ pub fn web_router(sessions: Arc<SessionManager>, profiles: Arc<ProfileStore>) ->
         .route("/api/sessions/{id}/tmux/send", post(api_tmux_send))
         .route("/api/sessions/{id}/tmux/kill", post(api_tmux_kill))
         .route("/api/sessions/{id}/tmux/attach", post(api_tmux_attach))
+        .route("/api/sessions/{id}/screen", get(api_session_screen))
         .route("/api/archives", get(api_list_archives))
         .route("/api/archives/search", get(api_search_archives))
         .route("/api/archives/{archive_id}", get(api_read_archive))
@@ -1343,6 +1344,19 @@ async fn api_tmux_attach(
             "status": "connected"
         }))
         .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_session_screen(State(st): State<WebState>, Path(id): Path<String>) -> Response {
+    let sess_arc = match st.sessions.get(&id).await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    };
+    let mut guard = sess_arc.lock().await;
+    match guard.snapshot_screen().await {
+        Ok(Some(screen)) => Json(json!({ "supported": true, "screen": screen })).into_response(),
+        Ok(None) => Json(json!({ "supported": false })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

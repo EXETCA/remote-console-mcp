@@ -140,6 +140,10 @@ pub trait ConsoleSession: Send + Sync {
     ) -> Result<Box<dyn ConsoleSession>, String> {
         Err("Direct channel tmux attach is not supported on this backend".to_string())
     }
+
+    async fn snapshot_screen(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 pub struct VirtualTmuxSession {
@@ -213,31 +217,84 @@ impl ConsoleSession for VirtualTmuxSession {
             return Err("Virtual tmux session closed".to_string());
         }
         let text = String::from_utf8_lossy(data);
+        let bytes = text.as_bytes();
         let mut cmds = Vec::new();
         let mut cur = String::new();
-        for ch in text.chars() {
-            if ch == '\x03' {
-                if !cur.is_empty() {
-                    let esc = cur.replace('\'', "'\\''");
-                    cmds.push(format!("tmux send-keys -t {} -l '{}'", self.tmux_target, esc));
-                    cur.clear();
+        let flush_lit = |cur: &mut String, cmds: &mut Vec<String>, tgt: &str| {
+            if !cur.is_empty() {
+                let esc = cur.replace('\'', "'\\''");
+                cmds.push(format!("tmux send-keys -t {} -l '{}'", tgt, esc));
+                cur.clear();
+            }
+        };
+
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == 0x1b {
+                flush_lit(&mut cur, &mut cmds, &self.tmux_target);
+                let rest = &bytes[i..];
+                if rest.starts_with(b"\x1b[A") {
+                    cmds.push(format!("tmux send-keys -t {} Up", self.tmux_target));
+                    i += 3;
+                } else if rest.starts_with(b"\x1b[B") {
+                    cmds.push(format!("tmux send-keys -t {} Down", self.tmux_target));
+                    i += 3;
+                } else if rest.starts_with(b"\x1b[C") {
+                    cmds.push(format!("tmux send-keys -t {} Right", self.tmux_target));
+                    i += 3;
+                } else if rest.starts_with(b"\x1b[D") {
+                    cmds.push(format!("tmux send-keys -t {} Left", self.tmux_target));
+                    i += 3;
+                } else if rest.starts_with(b"\x1b[H") {
+                    cmds.push(format!("tmux send-keys -t {} Home", self.tmux_target));
+                    i += 3;
+                } else if rest.starts_with(b"\x1b[F") {
+                    cmds.push(format!("tmux send-keys -t {} End", self.tmux_target));
+                    i += 3;
+                } else if rest.starts_with(b"\x1b[5~") {
+                    cmds.push(format!("tmux send-keys -t {} PPage", self.tmux_target));
+                    i += 4;
+                } else if rest.starts_with(b"\x1b[6~") {
+                    cmds.push(format!("tmux send-keys -t {} NPage", self.tmux_target));
+                    i += 4;
+                } else if rest.starts_with(b"\x1b[3~") {
+                    cmds.push(format!("tmux send-keys -t {} DC", self.tmux_target));
+                    i += 4;
+                } else {
+                    cmds.push(format!("tmux send-keys -t {} Escape", self.tmux_target));
+                    i += 1;
                 }
-                cmds.push(format!("tmux send-keys -t {} C-c", self.tmux_target));
-            } else if ch == '\n' || ch == '\r' {
-                if !cur.is_empty() {
-                    let esc = cur.replace('\'', "'\\''");
-                    cmds.push(format!("tmux send-keys -t {} -l '{}'", self.tmux_target, esc));
-                    cur.clear();
-                }
+                continue;
+            }
+            let b = bytes[i];
+            if b == b'\r' || b == b'\n' {
+                flush_lit(&mut cur, &mut cmds, &self.tmux_target);
                 cmds.push(format!("tmux send-keys -t {} C-m", self.tmux_target));
+                i += 1;
+            } else if b == b'\t' {
+                flush_lit(&mut cur, &mut cmds, &self.tmux_target);
+                cmds.push(format!("tmux send-keys -t {} Tab", self.tmux_target));
+                i += 1;
+            } else if b == 0x7f || b == 0x08 {
+                flush_lit(&mut cur, &mut cmds, &self.tmux_target);
+                cmds.push(format!("tmux send-keys -t {} BSpace", self.tmux_target));
+                i += 1;
+            } else if (1..=26).contains(&b) {
+                flush_lit(&mut cur, &mut cmds, &self.tmux_target);
+                let letter = (b'a' + (b - 1)) as char;
+                cmds.push(format!("tmux send-keys -t {} C-{}", self.tmux_target, letter));
+                i += 1;
             } else {
-                cur.push(ch);
+                let s = &text[i..];
+                if let Some(ch) = s.chars().next() {
+                    cur.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    i += 1;
+                }
             }
         }
-        if !cur.is_empty() {
-            let esc = cur.replace('\'', "'\\''");
-            cmds.push(format!("tmux send-keys -t {} -l '{}'", self.tmux_target, esc));
-        }
+        flush_lit(&mut cur, &mut cmds, &self.tmux_target);
         if !cmds.is_empty() {
             let payload = format!("{}\n", cmds.join("; "));
             let mut guard = self.parent.lock().await;
@@ -401,6 +458,61 @@ impl ConsoleSession for VirtualTmuxSession {
         } else {
             None
         }
+    }
+
+    async fn snapshot_screen(&mut self) -> Result<Option<String>, String> {
+        if self.closed {
+            return Ok(None);
+        }
+        let cmd = format!(
+            "printf '__V2D_B__\\n'; tmux capture-pane -t {} -p -S -0 2>/dev/null || true; printf '__V2D_E__\\n'\n",
+            self.tmux_target
+        );
+        let raw = {
+            let mut guard = self.parent.lock().await;
+            guard.send(cmd.as_bytes()).await?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1000);
+            let mut acc = String::new();
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let step = rem.min(std::time::Duration::from_millis(150)).as_millis() as u64;
+                if let Ok(bytes) = guard.read(step.max(40)).await {
+                    if !bytes.is_empty() {
+                        acc.push_str(&String::from_utf8_lossy(&bytes));
+                        let clean = Self::strip_ansi(&acc);
+                        if clean.lines().any(|l| {
+                            let t = l.trim();
+                            (t == "__V2D_E__" || t.ends_with("__V2D_E__")) && !t.contains("printf")
+                        }) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Self::strip_ansi(&acc)
+        };
+        let mut out = Vec::new();
+        let mut in_cap = false;
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.contains("capture-pane") || t.contains("printf") {
+                continue;
+            }
+            if t == "__V2D_B__" || t.ends_with("__V2D_B__") {
+                in_cap = true;
+                continue;
+            }
+            if t == "__V2D_E__" || t.ends_with("__V2D_E__") {
+                break;
+            }
+            if in_cap {
+                out.push(line.to_string());
+            }
+        }
+        Ok(Some(out.join("\n")))
     }
 }
 
