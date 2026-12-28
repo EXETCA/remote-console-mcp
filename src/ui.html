@@ -428,6 +428,10 @@
       </header>
 
       <div class="filterbar">
+        <div class="pill-group" id="viewModeSwitch">
+          <button class="pill active" data-view="cards" title="经过压缩与归档的 AI 消息流">消息流 (AI)</button>
+          <button class="pill" data-view="spectator" title="原始终端实时旁观（不记录历史、像真实终端原地刷新）">旁观终端 (只读)</button>
+        </div>
         <div class="pill-group" id="actorFilters">
           <button class="pill active" data-actor="all">全部</button>
           <button class="pill" data-actor="ai">AI 操作</button>
@@ -467,6 +471,8 @@
         </div>
       </section>
 
+      <pre id="spectatorPane" style="display:none;flex:1;margin:0;padding:14px 16px;background:#0a0e14;color:#d6deeb;font-family:var(--mono);font-size:12.5px;line-height:1.45;overflow:auto;white-space:pre-wrap;word-break:break-word;border-top:1px solid var(--border);"></pre>
+
       <button id="jumpLatestBtn" class="jump-latest-btn" style="display:none;" title="跳转到最新消息">↓ 有新消息</button>
 
       <section id="fsModal" style="display:none;position:fixed;inset:48px;background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;z-index:50;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px rgba(0,0,0,0.6);">
@@ -505,7 +511,11 @@
           <div style="display:flex;flex-direction:column;overflow:hidden;padding:10px;gap:8px;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
               <span id="tmuxTargetTitle" style="font-family:var(--mono);color:var(--text-muted);">未选择 TMUX 窗口 (点击左侧任意窗口连接查看)</span>
-              <div style="display:flex;gap:6px;">
+              <div style="display:flex;gap:8px;align-items:center;">
+                <label class="checkbox-label" title="每 2 秒自动捕获一次 TMUX 画面（不写入会话历史）">
+                  <input type="checkbox" id="tmuxAutoCapToggle" />
+                  <span>旁观自动刷新 (2s)</span>
+                </label>
                 <button id="tmuxCapBtn" disabled>刷新输出</button>
                 <button id="tmuxKillWinBtn" class="danger" disabled>关闭当前窗口</button>
               </div>
@@ -663,7 +673,10 @@
       encoding: 'utf-8',
       clearMode: 'divider',
       eventSource: null,
+      spectatorSource: null,
+      viewMode: 'cards',
       autoPollTimer: null,
+      tmuxAutoCapTimer: null,
       autoFollow: true,
       unseenCount: 0,
     };
@@ -673,6 +686,8 @@
       currentTitle: document.getElementById('currentTitle'),
       currentTarget: document.getElementById('currentTarget'),
       eventsPane: document.getElementById('eventsPane'),
+      spectatorPane: document.getElementById('spectatorPane'),
+      viewModeSwitch: document.getElementById('viewModeSwitch'),
       cmdInput: document.getElementById('cmdInput'),
       sendBtn: document.getElementById('sendBtn'),
       ctrlCBtn: document.getElementById('ctrlCBtn'),
@@ -685,6 +700,7 @@
       tmuxTargetTitle: document.getElementById('tmuxTargetTitle'),
       tmuxOutput: document.getElementById('tmuxOutput'),
       tmuxCapBtn: document.getElementById('tmuxCapBtn'),
+      tmuxAutoCapToggle: document.getElementById('tmuxAutoCapToggle'),
       tmuxKillWinBtn: document.getElementById('tmuxKillWinBtn'),
       tmuxCmdInput: document.getElementById('tmuxCmdInput'),
       tmuxSendBtn: document.getElementById('tmuxSendBtn'),
@@ -887,18 +903,26 @@
       }
 
       if (state.archives.length > 0) {
-        html += `<div class="section-title" style="margin-top:16px;"><span>压缩归档 (${state.archives.length})</span></div>`;
+        const grouped = new Map();
         for (const a of state.archives.slice().reverse()) {
-          const isSel = state.selectedArchiveId === a.archive_id;
+          if (!grouped.has(a.session_id)) grouped.set(a.session_id, []);
+          grouped.get(a.session_id).push(a);
+        }
+        html += `<div class="section-title" style="margin-top:16px;"><span>压缩归档 (${grouped.size} 会话 / ${state.archives.length} 分片)</span></div>`;
+        for (const [sid, list] of grouped.entries()) {
+          const totalEvents = list.reduce((acc, x) => acc + (x.event_count || 0), 0);
+          const totalKb = Math.max(1, Math.round(list.reduce((acc, x) => acc + (x.compressed_bytes || 0), 0) / 1024));
+          const latest = list[0];
+          const isSel = list.some(x => x.archive_id === state.selectedArchiveId);
           html += `
-            <div class="session-item archive-item ${isSel ? 'active' : ''}" data-archive="${escapeHtml(a.archive_id)}">
+            <div class="session-item archive-item ${isSel ? 'active' : ''}" data-archive="${escapeHtml(latest.archive_id)}">
               <div class="session-top">
-                <span class="session-id">${escapeHtml(a.session_id)}</span>
-                <span class="badge badge-closed">${a.event_count} 条</span>
+                <span class="session-id">${escapeHtml(sid)}</span>
+                <span class="badge badge-closed" style="white-space:nowrap;flex-shrink:0;">${totalEvents} 条</span>
               </div>
-              <div class="session-meta">
-                <span class="session-target">${escapeHtml(a.archive_id)}</span>
-                <span>${Math.max(1, Math.round(a.compressed_bytes / 1024))} KB</span>
+              <div class="session-meta" style="gap:8px;">
+                <span class="session-target" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${list.length > 1 ? `${list.length} 个分片 · 最新 ${escapeHtml(latest.archive_id)}` : escapeHtml(latest.archive_id)}</span>
+                <span style="white-space:nowrap;flex-shrink:0;">${totalKb} KB</span>
               </div>
             </div>
           `;
@@ -966,6 +990,7 @@
         state.eventSource.close();
         state.eventSource = null;
       }
+      disconnectSpectator();
 
       const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/history?limit=500`);
       if (!res.ok) {
@@ -989,17 +1014,218 @@
           try {
             const ev = JSON.parse(msg.data);
             if (!state.events.some(e => e.id === ev.id)) {
-              state.events.push(ev);
-              if (state.events.length > 2000) {
-                state.events.shift();
+              const prev = state.events[state.events.length - 1];
+              const canMerge = prev
+                && prev.actor === 'system' && prev.direction === 'out' && prev.kind === 'pump' && !prev.raw_hex
+                && ev.actor === 'system' && ev.direction === 'out' && ev.kind === 'pump' && !ev.raw_hex
+                && (new Date(ev.timestamp) - new Date(prev.timestamp)) < 2000
+                && (prev.content.length + ev.content.length) < 65536;
+              if (canMerge) {
+                prev.id = ev.id;
+                prev.timestamp = ev.timestamp;
+                prev.content = compactPumpUiText(prev.content, ev.content);
+                appendEventCard(prev, true);
+              } else {
+                state.events.push(ev);
+                if (state.events.length > 2000) {
+                  state.events.shift();
+                }
+                appendEventCard(ev, false);
               }
-              appendEventCard(ev);
             }
           } catch {}
         });
         state.eventSource = es;
+        if (state.viewMode === 'spectator') {
+          connectSpectator(id);
+        }
       }
     }
+
+    // Lightweight VT100/ANSI screen buffer for the read-only spectator terminal
+    const vtScreen = {
+      lines: [''],
+      row: 0,
+      col: 0,
+      escBuf: '',
+      inEsc: false,
+      maxLines: 600,
+      reset() {
+        this.lines = [''];
+        this.row = 0;
+        this.col = 0;
+        this.escBuf = '';
+        this.inEsc = false;
+      },
+      ensureRow(r) {
+        while (this.lines.length <= r) {
+          this.lines.push('');
+        }
+        if (this.lines.length > this.maxLines) {
+          const drop = this.lines.length - this.maxLines;
+          this.lines.splice(0, drop);
+          this.row = Math.max(0, this.row - drop);
+        }
+      },
+      writeChar(ch) {
+        this.ensureRow(this.row);
+        let line = this.lines[this.row];
+        if (this.col > line.length) {
+          line = line + ' '.repeat(this.col - line.length);
+        }
+        this.lines[this.row] = line.slice(0, this.col) + ch + line.slice(this.col + 1);
+        this.col += 1;
+      },
+      applyCsi(seq) {
+        const cmd = seq[seq.length - 1];
+        const body = seq.slice(1, -1).replace(/^\?/, '');
+        const params = body ? body.split(';').map(n => Number(n) || 0) : [];
+        const p0 = params[0] || 0;
+        if (cmd === 'J' && (p0 === 2 || p0 === 3)) {
+          this.reset();
+        } else if (cmd === 'K') {
+          this.ensureRow(this.row);
+          if (p0 === 0) {
+            this.lines[this.row] = this.lines[this.row].slice(0, this.col);
+          } else if (p0 === 2) {
+            this.lines[this.row] = '';
+          }
+        } else if (cmd === 'H' || cmd === 'f') {
+          const r = Math.max(0, (params[0] || 1) - 1);
+          const c = Math.max(0, (params[1] || 1) - 1);
+          this.row = Math.min(r, this.maxLines - 1);
+          this.col = c;
+          this.ensureRow(this.row);
+        } else if (cmd === 'A') {
+          this.row = Math.max(0, this.row - (p0 || 1));
+        } else if (cmd === 'B') {
+          this.row += (p0 || 1);
+          this.ensureRow(this.row);
+        } else if (cmd === 'C') {
+          this.col += (p0 || 1);
+        } else if (cmd === 'D') {
+          this.col = Math.max(0, this.col - (p0 || 1));
+        } else if (cmd === 'G') {
+          this.col = Math.max(0, (p0 || 1) - 1);
+        }
+      },
+      feed(text) {
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i];
+          if (this.inEsc) {
+            this.escBuf += ch;
+            if (this.escBuf.length === 1 && ch !== '[' && ch !== ']') {
+              if (ch === 'c') this.reset();
+              this.inEsc = false;
+              this.escBuf = '';
+              continue;
+            }
+            if (this.escBuf[0] === '[') {
+              const code = ch.charCodeAt(0);
+              if (this.escBuf.length > 1 && code >= 0x40 && code <= 0x7e) {
+                this.applyCsi(this.escBuf);
+                this.inEsc = false;
+                this.escBuf = '';
+              } else if (this.escBuf.length > 32) {
+                this.inEsc = false;
+                this.escBuf = '';
+              }
+            } else if (this.escBuf[0] === ']') {
+              if (ch === '\x07' || (ch === '\\' && this.escBuf.endsWith('\x1b\\')) || this.escBuf.length > 256) {
+                this.inEsc = false;
+                this.escBuf = '';
+              }
+            }
+            continue;
+          }
+          if (ch === '\x1b') {
+            this.inEsc = true;
+            this.escBuf = '';
+          } else if (ch === '\r') {
+            this.col = 0;
+          } else if (ch === '\n') {
+            this.row += 1;
+            this.col = 0;
+            this.ensureRow(this.row);
+          } else if (ch === '\x08') {
+            this.col = Math.max(0, this.col - 1);
+          } else if (ch >= ' ' || ch === '\t') {
+            if (ch === '\t') {
+              const spaces = 4 - (this.col % 4);
+              for (let s = 0; s < spaces; s++) this.writeChar(' ');
+            } else {
+              this.writeChar(ch);
+            }
+          }
+        }
+      },
+      render() {
+        return this.lines.join('\n');
+      },
+    };
+
+    function disconnectSpectator() {
+      if (state.spectatorSource) {
+        state.spectatorSource.close();
+        state.spectatorSource = null;
+      }
+    }
+
+    function connectSpectator(id) {
+      disconnectSpectator();
+      if (!id || state.selectedStatus !== 'active') {
+        el.spectatorPane.textContent = '(当前未选中运行中的会话，旁观终端仅支持活跃会话)';
+        return;
+      }
+      vtScreen.reset();
+      el.spectatorPane.textContent = '正在连接旁观终端流...';
+      const es = new EventSource(`/api/sessions/${encodeURIComponent(id)}/spectator`);
+      es.addEventListener('spectator_init', (msg) => {
+        try {
+          const data = JSON.parse(msg.data);
+          vtScreen.reset();
+          vtScreen.feed(data.text || '');
+          el.spectatorPane.textContent = vtScreen.render() || '(等待终端输出...)';
+          if (state.autoFollow) {
+            el.spectatorPane.scrollTop = el.spectatorPane.scrollHeight;
+          }
+        } catch {}
+      });
+      es.addEventListener('spectator_chunk', (msg) => {
+        try {
+          const data = JSON.parse(msg.data);
+          vtScreen.feed(data.text || '');
+          el.spectatorPane.textContent = vtScreen.render();
+          if (state.autoFollow) {
+            el.spectatorPane.scrollTop = el.spectatorPane.scrollHeight;
+          }
+        } catch {}
+      });
+      state.spectatorSource = es;
+    }
+
+    function setViewMode(mode) {
+      state.viewMode = mode;
+      el.viewModeSwitch.querySelectorAll('.pill').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === mode);
+      });
+      if (mode === 'spectator') {
+        el.eventsPane.style.display = 'none';
+        el.spectatorPane.style.display = 'block';
+        el.jumpLatestBtn.style.display = 'none';
+        connectSpectator(state.selectedId);
+      } else {
+        disconnectSpectator();
+        el.spectatorPane.style.display = 'none';
+        el.eventsPane.style.display = '';
+      }
+    }
+
+    el.viewModeSwitch.addEventListener('click', (e) => {
+      const btn = e.target.closest('.pill');
+      if (!btn || !btn.dataset.view) return;
+      setViewMode(btn.dataset.view);
+    });
 
     async function selectArchive(archiveId) {
       state.selectedId = null;
@@ -1011,6 +1237,7 @@
         state.eventSource.close();
         state.eventSource = null;
       }
+      disconnectSpectator();
       renderSessionList();
       updateControls();
 
@@ -1071,7 +1298,35 @@
       `;
     }
 
-    function appendEventCard(ev) {
+    function isSpinnerLine(s) {
+      const t = s.trim();
+      if (!t || t.length > 3) return false;
+      return /^[/\\|\-◐◓◑◒◴◷◶◵\u2800-\u28ff]+$/.test(t);
+    }
+
+    function parseSpinnerSummary(s) {
+      const m = s.trim().match(/^\[spinner ×(\d+)\]$/);
+      return m ? Number(m[1]) : 0;
+    }
+
+    function compactPumpUiText(prevText, nextText) {
+      const prevLines = prevText.split('\n');
+      const nextLines = nextText.split('\n');
+      const prevTail = prevLines[prevLines.length - 1] || '';
+      const nextHead = nextLines[0] || '';
+      const prevCount = parseSpinnerSummary(prevTail) || (isSpinnerLine(prevTail) ? 1 : 0);
+      const nextCount = parseSpinnerSummary(nextHead) || (isSpinnerLine(nextHead) ? 1 : 0);
+      if (prevCount > 0 && nextCount > 0) {
+        prevLines[prevLines.length - 1] = `[spinner ×${prevCount + nextCount}]`;
+        return prevLines.concat(nextLines.slice(1)).join('\n');
+      }
+      if (prevCount > 0 || nextCount > 0) {
+        return prevText + '\n' + nextText;
+      }
+      return prevText + nextText;
+    }
+
+    function appendEventCard(ev, merged = false) {
       if (!matchesFilter(ev)) return;
       const pane = el.eventsPane;
       if (state.clearMode === 'follow' && hasClearScreen(decodeEventText(ev))) {
@@ -1080,9 +1335,19 @@
       }
       const empty = pane.querySelector('.empty-state');
       if (empty) empty.remove();
-      pane.insertAdjacentHTML('beforeend', renderEventCardHtml(ev));
-      while (pane.children.length > 2000) {
-        pane.firstElementChild.remove();
+      const lastCard = pane.lastElementChild;
+      if (merged && lastCard && lastCard.classList.contains('actor-system') && lastCard.classList.contains('dir-out') && lastCard.classList.contains('kind-pump')) {
+        const timeEl = lastCard.querySelector('.event-time');
+        if (timeEl) timeEl.textContent = `#${ev.id} · ${fmtTime(ev.timestamp)}`;
+        const copyBtn = lastCard.querySelector('.copy-ev-btn');
+        if (copyBtn) copyBtn.dataset.evId = ev.id;
+        const bodyEl = lastCard.querySelector('.event-body');
+        if (bodyEl) bodyEl.textContent = cleanAnsi(decodeEventText(ev));
+      } else {
+        pane.insertAdjacentHTML('beforeend', renderEventCardHtml(ev));
+        while (pane.children.length > 2000) {
+          pane.firstElementChild.remove();
+        }
       }
       if (state.autoFollow) {
         state.unseenCount = 0;
@@ -1686,6 +1951,7 @@
       el.tmuxSendBtn.disabled = false;
       await captureTmuxWindow();
       await refreshTmuxList();
+      syncTmuxAutoCap();
     }
 
     async function captureTmuxWindow() {
@@ -1697,12 +1963,34 @@
       el.tmuxOutput.scrollTop = el.tmuxOutput.scrollHeight;
     }
 
+    function stopTmuxAutoCap() {
+      if (state.tmuxAutoCapTimer) {
+        clearInterval(state.tmuxAutoCapTimer);
+        state.tmuxAutoCapTimer = null;
+      }
+    }
+
+    function syncTmuxAutoCap() {
+      stopTmuxAutoCap();
+      if (el.tmuxAutoCapToggle.checked && el.tmuxModal.style.display === 'flex' && activeTmuxTarget) {
+        state.tmuxAutoCapTimer = setInterval(() => {
+          captureTmuxWindow().catch(() => {});
+        }, 2000);
+      }
+    }
+
+    el.tmuxAutoCapToggle.addEventListener('change', syncTmuxAutoCap);
+
     el.tmuxBtn.addEventListener('click', async () => {
       if (!state.selectedId) return;
       el.tmuxModal.style.display = 'flex';
       await refreshTmuxList(state.selectedId);
+      syncTmuxAutoCap();
     });
-    el.tmuxCloseBtn.addEventListener('click', () => { el.tmuxModal.style.display = 'none'; });
+    el.tmuxCloseBtn.addEventListener('click', () => {
+      el.tmuxModal.style.display = 'none';
+      stopTmuxAutoCap();
+    });
     el.tmuxRefreshBtn.addEventListener('click', () => refreshTmuxList());
     el.tmuxCapBtn.addEventListener('click', () => captureTmuxWindow());
     el.tmuxKillWinBtn.addEventListener('click', async () => {
