@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -32,6 +33,7 @@ pub struct HumanSendRequest {
     pub is_hex: Option<bool>,
     pub encoding: Option<String>,
     pub wait_ms: Option<u64>,
+    pub return_screen: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +65,11 @@ pub fn web_router(sessions: Arc<SessionManager>, profiles: Arc<ProfileStore>) ->
         .route("/api/sessions/{id}/tmux/kill", post(api_tmux_kill))
         .route("/api/sessions/{id}/tmux/attach", post(api_tmux_attach))
         .route("/api/sessions/{id}/screen", get(api_session_screen))
+        .route("/api/sessions/{id}/screen/events", get(api_session_screen_events))
+        .route("/api/sessions/{id}/terminal/ws", get(api_terminal_ws))
+        .route("/vendor/xterm.min.css", get(vendor_xterm_css))
+        .route("/vendor/xterm.min.js", get(vendor_xterm_js))
+        .route("/vendor/addon-fit.min.js", get(vendor_addon_fit_js))
         .route("/api/archives", get(api_list_archives))
         .route("/api/archives/search", get(api_search_archives))
         .route("/api/archives/{archive_id}", get(api_read_archive))
@@ -81,6 +88,201 @@ pub fn web_router(sessions: Arc<SessionManager>, profiles: Arc<ProfileStore>) ->
 
 async fn index_html() -> Html<&'static str> {
     Html(include_str!("ui.html"))
+}
+
+async fn vendor_xterm_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("vendor/xterm.min.css"),
+    )
+        .into_response()
+}
+
+async fn vendor_xterm_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        include_str!("vendor/xterm.min.js"),
+    )
+        .into_response()
+}
+
+async fn vendor_addon_fit_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        include_str!("vendor/addon-fit.min.js"),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalWsQuery {
+    cols: Option<u32>,
+    rows: Option<u32>,
+}
+
+async fn api_terminal_ws(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Query(q): Query<TerminalWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let cols = q.cols.unwrap_or(120).clamp(20, 500);
+    let rows = q.rows.unwrap_or(36).clamp(5, 200);
+    ws.on_upgrade(move |socket| handle_terminal_ws(st, id, cols, rows, socket))
+}
+
+fn parse_ws_resize(text: &str) -> Option<(u32, u32)> {
+    if !text.starts_with("{\"type\":\"resize\"") {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let cols = v.get("cols")?.as_u64()? as u32;
+    let rows = v.get("rows")?.as_u64()? as u32;
+    Some((cols.clamp(20, 500), rows.clamp(5, 200)))
+}
+
+async fn handle_terminal_ws(
+    st: WebState,
+    id: String,
+    cols: u32,
+    rows: u32,
+    mut socket: WebSocket,
+) {
+    // 1. If this is a TMUX session, open a dedicated PTY channel (`tmux attach-session`)
+    if let Ok(mut pty) = st.sessions.open_tmux_pty_stream(&id, cols, rows).await {
+        loop {
+            tokio::select! {
+                maybe_out = pty.output_rx.recv() => {
+                    match maybe_out {
+                        Some(bytes) => {
+                            if socket.send(Message::Binary(bytes.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                maybe_ws = socket.recv() => {
+                    match maybe_ws {
+                        Some(Ok(Message::Binary(b))) => {
+                            if pty.input_tx.send(b.to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Text(t))) => {
+                            if let Some((c, r)) = parse_ws_resize(t.as_str()) {
+                                let _ = pty.resize_tx.send((c, r)).await;
+                            } else if pty.input_tx.send(t.as_bytes().to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = pty.close_tx.send(());
+        return;
+    }
+
+    // 2. Otherwise (raw SSH / Serial / Telnet), attach to the original session's spectator stream + send()
+    let sess_arc = match st.sessions.get(&id).await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(format!("\r\n[Session error: {}]\r\n", e).into()))
+                .await;
+            return;
+        }
+    };
+    let (snapshot, mut rx) = match st.sessions.subscribe_spectator(&id).await {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(format!("\r\n[Spectator error: {}]\r\n", e).into()))
+                .await;
+            return;
+        }
+    };
+    if !snapshot.is_empty()
+        && socket
+            .send(Message::Binary(snapshot.into_bytes().into()))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    let mut line_buf = String::new();
+    loop {
+        tokio::select! {
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(chunk) => {
+                        if !chunk.is_empty()
+                            && socket
+                                .send(Message::Binary(chunk.into_bytes().into()))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            maybe_ws = socket.recv() => {
+                match maybe_ws {
+                    Some(Ok(Message::Binary(b))) => {
+                        let bytes = b.to_vec();
+                        let mut guard = sess_arc.lock().await;
+                        if guard.send(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(t))) => {
+                        let s = t.as_str();
+                        if parse_ws_resize(s).is_some() {
+                            continue;
+                        }
+                        let bytes = s.as_bytes().to_vec();
+                        {
+                            let mut guard = sess_arc.lock().await;
+                            if guard.send(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        for ch in s.chars() {
+                            if ch == '\r' || ch == '\n' {
+                                let cmd_line = std::mem::take(&mut line_buf);
+                                if !cmd_line.trim().is_empty() {
+                                    st.sessions
+                                        .record_event_raw(
+                                            &id,
+                                            "human",
+                                            "in",
+                                            "human_send",
+                                            cmd_line.clone(),
+                                            cmd_line.len(),
+                                            Some(cmd_line.as_bytes()),
+                                        )
+                                        .await;
+                                }
+                            } else if ch == '\x7f' || ch == '\x08' {
+                                line_buf.pop();
+                            } else if !ch.is_control() {
+                                line_buf.push(ch);
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 async fn api_list_sessions(State(st): State<WebState>) -> Json<serde_json::Value> {
@@ -210,12 +412,15 @@ async fn api_session_send(
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
     }
 
-    let wait_ms = req.wait_ms.unwrap_or(400);
+    let wait_ms = req
+        .wait_ms
+        .unwrap_or(if req.return_screen.unwrap_or(false) { 0 } else { 400 });
     let mut output = String::new();
     if wait_ms > 0 {
-        match guard.read(wait_ms).await {
+        let res = guard.read(wait_ms).await;
+        drop(guard);
+        match res {
             Ok(out_bytes) => {
-                drop(guard);
                 output = String::from_utf8_lossy(&out_bytes).into_owned();
                 if !output.is_empty() {
                     sessions
@@ -232,21 +437,35 @@ async fn api_session_send(
                 }
             }
             Err(e) => {
-                drop(guard);
                 sessions
                     .record_event(&id, "human", "info", "error", &e, 0)
                     .await;
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
+                    .into_response();
             }
+        }
+    } else {
+        drop(guard);
+    }
+
+    let mut screen_opt: Option<String> = None;
+    if req.return_screen.unwrap_or(false) {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let mut g = sess_arc.lock().await;
+        if let Ok(Some(s)) = g.snapshot_screen().await {
+            screen_opt = Some(s);
         }
     }
 
-    Json(json!({
+    let mut body = json!({
         "session_id": id,
         "bytes_sent": len,
         "output": output
-    }))
-    .into_response()
+    });
+    if let Some(screen) = screen_opt {
+        body["screen"] = json!(screen);
+    }
+    Json(body).into_response()
 }
 
 async fn api_session_read(
@@ -1359,4 +1578,57 @@ async fn api_session_screen(State(st): State<WebState>, Path(id): Path<String>) 
         Ok(None) => Json(json!({ "supported": false })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+async fn api_session_screen_events(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+) -> Response {
+    let sess_arc = match st.sessions.get(&id).await {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(16);
+    tokio::spawn(async move {
+        let mut last_screen: Option<String> = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let snap = {
+                let mut guard = sess_arc.lock().await;
+                guard.snapshot_screen().await
+            };
+            match snap {
+                Ok(Some(screen)) => {
+                    if last_screen.as_deref() != Some(screen.as_str()) {
+                        last_screen = Some(screen.clone());
+                        let ev = Event::default()
+                            .event("screen")
+                            .data(json!({ "supported": true, "screen": screen }).to_string());
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let ev = Event::default()
+                        .event("screen")
+                        .data(json!({ "supported": false }).to_string());
+                    let _ = tx.send(Ok(ev)).await;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
 }

@@ -141,9 +141,82 @@ pub trait ConsoleSession: Send + Sync {
         Err("Direct channel tmux attach is not supported on this backend".to_string())
     }
 
+    async fn open_tmux_pty_for_target(
+        &self,
+        _tmux_target: &str,
+        _cols: u32,
+        _rows: u32,
+    ) -> Result<TmuxPtyStream, String> {
+        Err("Direct PTY terminal stream is only supported on SSH backends".to_string())
+    }
+
+    async fn open_tmux_pty_stream(
+        &self,
+        _cols: u32,
+        _rows: u32,
+    ) -> Result<TmuxPtyStream, String> {
+        Err("Direct PTY terminal stream is only supported for TMUX sessions".to_string())
+    }
+
     async fn snapshot_screen(&mut self) -> Result<Option<String>, String> {
         Ok(None)
     }
+}
+
+pub struct TmuxPtyStream {
+    pub input_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pub resize_tx: tokio::sync::mpsc::Sender<(u32, u32)>,
+    pub output_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    pub close_tx: tokio::sync::oneshot::Sender<()>,
+}
+
+fn compute_tmux_delta(last_lines: &[String], new_lines: &[String]) -> Vec<String> {
+    if last_lines.is_empty() {
+        return new_lines.to_vec();
+    }
+    if new_lines.is_empty() || last_lines == new_lines {
+        return Vec::new();
+    }
+
+    // 1. Exact suffix-of-last == prefix-of-new overlap
+    let max_k = last_lines.len().min(new_lines.len());
+    for k in (1..=max_k).rev() {
+        if last_lines[last_lines.len() - k..] == new_lines[..k] {
+            return new_lines[k..].to_vec();
+        }
+    }
+
+    // 2. Non-scrolled window with mutated prompt at the bottom: longest common prefix
+    if last_lines[0] == new_lines[0] {
+        let mut lcp = 0usize;
+        while lcp < last_lines.len() && lcp < new_lines.len() && last_lines[lcp] == new_lines[lcp] {
+            lcp += 1;
+        }
+        return new_lines[lcp..].to_vec();
+    }
+
+    // 3. Scrolled window where the bottom prompt line was mutated (e.g., `user:~$ ` -> `user:~$ ls`):
+    //    Exclude the last line of last_lines and search backwards in new_lines for a stable anchor.
+    if last_lines.len() >= 2 {
+        let stable_last = &last_lines[..last_lines.len() - 1];
+        for anchor_len in [6usize, 4, 2, 1] {
+            if stable_last.len() < anchor_len {
+                continue;
+            }
+            let anchor = &stable_last[stable_last.len() - anchor_len..];
+            if anchor_len == 1 && anchor[0].trim().is_empty() {
+                continue;
+            }
+            if let Some(pos) = new_lines
+                .windows(anchor_len)
+                .rposition(|win| win == anchor)
+            {
+                return new_lines[pos + anchor_len..].to_vec();
+            }
+        }
+    }
+
+    new_lines.to_vec()
 }
 
 pub struct VirtualTmuxSession {
@@ -420,29 +493,7 @@ impl ConsoleSession for VirtualTmuxSession {
             return Ok(out.into_bytes());
         }
 
-        // Compute newly added suffix lines compared to last_lines
-        let mut overlap = 0usize;
-        if !self.last_lines.is_empty() {
-            let max_k = self.last_lines.len().min(lines.len());
-            for k in (1..=max_k).rev() {
-                if self.last_lines[self.last_lines.len() - k..] == lines[..k] {
-                    overlap = k;
-                    break;
-                }
-            }
-        }
-        let delta: Vec<String> = if overlap > 0 {
-            lines[overlap..].to_vec()
-        } else {
-            let mut lcp = 0usize;
-            while lcp < self.last_lines.len()
-                && lcp < lines.len()
-                && self.last_lines[lcp] == lines[lcp]
-            {
-                lcp += 1;
-            }
-            lines[lcp..].to_vec()
-        };
+        let delta = compute_tmux_delta(&self.last_lines, &lines);
         self.last_lines = lines;
         if delta.is_empty() {
             return Ok(prefix_notice.map(|s| s.into_bytes()).unwrap_or_default());
@@ -472,6 +523,17 @@ impl ConsoleSession for VirtualTmuxSession {
         } else {
             None
         }
+    }
+
+    async fn open_tmux_pty_stream(
+        &self,
+        cols: u32,
+        rows: u32,
+    ) -> Result<TmuxPtyStream, String> {
+        let guard = self.parent.lock().await;
+        guard
+            .open_tmux_pty_for_target(&self.tmux_target, cols, rows)
+            .await
     }
 
     async fn snapshot_screen(&mut self) -> Result<Option<String>, String> {
@@ -1381,6 +1443,17 @@ impl SessionManager {
         let rx = entry.spectator_tx.subscribe();
         let snapshot = entry.spectator_buf.lock().await.clone();
         Ok((snapshot, rx))
+    }
+
+    pub async fn open_tmux_pty_stream(
+        &self,
+        session_id: &str,
+        cols: u32,
+        rows: u32,
+    ) -> Result<TmuxPtyStream, String> {
+        let sess = self.get(session_id).await?;
+        let guard = sess.lock().await;
+        guard.open_tmux_pty_stream(cols, rows).await
     }
 
     pub async fn subscribe(
@@ -4331,5 +4404,23 @@ mod tests {
             .iter()
             .any(|e| e.kind == "hot_reload"));
         let _ = mgr2.remove_and_close("s-hot").await;
+    }
+
+    #[test]
+    fn compute_tmux_delta_avoids_scrollback_replay_when_prompt_mutates() {
+        let mut last: Vec<String> = (1..=118).map(|i| format!("old_line_{}", i)).collect();
+        last.push("robot@HomeService:~$".to_string());
+
+        let mut next: Vec<String> = (41..=118).map(|i| format!("old_line_{}", i)).collect();
+        next.push("robot@HomeService:~$ ls".to_string());
+        for i in 1..=39 {
+            next.push(format!("new_file_{}", i));
+        }
+        next.push("robot@HomeService:~$".to_string());
+
+        let delta = super::compute_tmux_delta(&last, &next);
+        assert_eq!(delta.first().map(String::as_str), Some("robot@HomeService:~$ ls"));
+        assert_eq!(delta.len(), 41);
+        assert!(!delta.iter().any(|l| l.starts_with("old_line_")));
     }
 }

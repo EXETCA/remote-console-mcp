@@ -387,6 +387,9 @@
     .fs-table tr.fs-row { cursor: pointer; }
     .fs-table tr.fs-row:hover td { background: var(--bg-elev); }
   </style>
+  <link rel="stylesheet" href="/vendor/xterm.min.css" />
+  <script src="/vendor/xterm.min.js"></script>
+  <script src="/vendor/addon-fit.min.js"></script>
 </head>
 <body>
   <div class="app">
@@ -472,7 +475,7 @@
         </div>
       </section>
 
-      <pre id="spectatorPane" tabindex="0" title="点击此处聚焦后可直接键盘输入（支持 Esc、方向键、Ctrl+C、vim）" style="display:none;flex:1;margin:0;padding:14px 16px;background:#0a0e14;color:#d6deeb;font-family:var(--mono);font-size:12.5px;line-height:1.45;overflow:auto;white-space:pre-wrap;word-break:break-word;border-top:1px solid var(--border);outline:none;"></pre>
+      <div id="spectatorPane" tabindex="0" title="原生真终端模式（支持 Esc、方向键、Ctrl+C、vim、中文输入法与粘贴）" style="display:none;flex:1;padding:8px 10px;background:#0a0e14;border-top:1px solid var(--border);overflow:hidden;min-height:0;"></div>
 
       <button id="jumpLatestBtn" class="jump-latest-btn" style="display:none;" title="跳转到最新消息">↓ 有新消息</button>
 
@@ -1171,66 +1174,100 @@
       },
     };
 
-    let tmuxScreenTimer = null;
+    let xtermTerm = null;
+    let xtermFit = null;
+    let xtermResizeObserver = null;
     function disconnectSpectator() {
-      if (tmuxScreenTimer) {
-        clearInterval(tmuxScreenTimer);
-        tmuxScreenTimer = null;
+      if (xtermResizeObserver) {
+        xtermResizeObserver.disconnect();
+        xtermResizeObserver = null;
       }
       if (state.spectatorSource) {
         state.spectatorSource.close();
         state.spectatorSource = null;
       }
+      if (xtermTerm) {
+        try { xtermTerm.dispose(); } catch {}
+        xtermTerm = null;
+        xtermFit = null;
+      }
     }
 
     function connectSpectator(id) {
       disconnectSpectator();
+      el.spectatorPane.innerHTML = '';
       if (!id || state.selectedStatus !== 'active') {
         el.spectatorPane.textContent = '(当前未选中运行中的会话，终端模式仅支持活跃会话)';
         return;
       }
-      if (el.currentTitle.textContent.includes('(TMUX)')) {
-        const pullScreen = async () => {
-          if (state.selectedId !== id || state.viewMode !== 'spectator') return;
-          try {
-            const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/screen`);
-            if (!res.ok) return;
-            const data = await res.json();
-            if (data.supported) {
-              el.spectatorPane.textContent = data.screen || '(空画布)';
-            }
-          } catch {}
-        };
-        el.spectatorPane.textContent = '正在加载 TMUX 2D 终端画布（点击此处可直接键盘操作 vim/Esc/方向键）...';
-        pullScreen();
-        tmuxScreenTimer = setInterval(pullScreen, 450);
+      if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') {
+        el.spectatorPane.textContent = '终端组件加载失败，请刷新页面重试';
         return;
       }
-      vtScreen.reset();
-      el.spectatorPane.textContent = '正在连接旁观终端流...';
-      const es = new EventSource(`/api/sessions/${encodeURIComponent(id)}/spectator`);
-      es.addEventListener('spectator_init', (msg) => {
-        try {
-          const data = JSON.parse(msg.data);
-          vtScreen.reset();
-          vtScreen.feed(data.text || '');
-          el.spectatorPane.textContent = vtScreen.render() || '(等待终端输出...)';
-          if (state.autoFollow) {
-            el.spectatorPane.scrollTop = el.spectatorPane.scrollHeight;
-          }
-        } catch {}
+
+      const term = new Terminal({
+        cursorBlink: true,
+        fontSize: 13,
+        lineHeight: 1.2,
+        fontFamily: 'Consolas, "Cascadia Mono", Menlo, monospace',
+        theme: { background: '#0a0e14', foreground: '#d6deeb', cursor: '#82aaff' },
+        scrollback: 5000,
       });
-      es.addEventListener('spectator_chunk', (msg) => {
-        try {
-          const data = JSON.parse(msg.data);
-          vtScreen.feed(data.text || '');
-          el.spectatorPane.textContent = vtScreen.render();
-          if (state.autoFollow) {
-            el.spectatorPane.scrollTop = el.spectatorPane.scrollHeight;
-          }
-        } catch {}
+      const fitAddon = new FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+      term.open(el.spectatorPane);
+      try { fitAddon.fit(); } catch {}
+      xtermTerm = term;
+      xtermFit = fitAddon;
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const cols = term.cols || 120;
+      const rows = term.rows || 36;
+      const ws = new WebSocket(`${proto}//${location.host}/api/sessions/${encodeURIComponent(id)}/terminal/ws?cols=${cols}&rows=${rows}`);
+      ws.binaryType = 'arraybuffer';
+      state.spectatorSource = ws;
+
+      ws.onopen = () => {
+        if (state.selectedId !== id || state.viewMode !== 'spectator') {
+          ws.close();
+          return;
+        }
+        try { fitAddon.fit(); } catch {}
+        term.focus();
+      };
+      ws.onmessage = (ev) => {
+        if (state.selectedId !== id || state.viewMode !== 'spectator') return;
+        if (ev.data instanceof ArrayBuffer) {
+          term.write(new Uint8Array(ev.data));
+        } else {
+          term.write(ev.data);
+        }
+      };
+      ws.onclose = () => {
+        if (state.selectedId === id && state.viewMode === 'spectator' && xtermTerm === term) {
+          term.write('\r\n\x1b[33m[终端连接已断开]\x1b[0m\r\n');
+        }
+      };
+      term.onData((data) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(data);
+        }
       });
-      state.spectatorSource = es;
+      term.onResize(({ cols, rows }) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+        }
+      });
+
+      if (typeof ResizeObserver !== 'undefined') {
+        xtermResizeObserver = new ResizeObserver(() => {
+          if (state.viewMode === 'spectator' && xtermFit) {
+            try { xtermFit.fit(); } catch {}
+          }
+        });
+        xtermResizeObserver.observe(el.spectatorPane);
+      }
+      term.focus();
     }
 
     function setViewMode(mode) {
@@ -2145,82 +2182,9 @@
       }
     });
 
-    let termKeyBuf = '';
-    let termKeyTimer = null;
-    async function flushTermKeyBuf() {
-      if (termKeyTimer) {
-        clearTimeout(termKeyTimer);
-        termKeyTimer = null;
-      }
-      if (!termKeyBuf || !state.selectedId || state.selectedStatus !== 'active') {
-        termKeyBuf = '';
-        return;
-      }
-      const payload = termKeyBuf;
-      termKeyBuf = '';
-      const sid = state.selectedId;
-      await fetch(`/api/sessions/${encodeURIComponent(sid)}/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ data: payload, append_newline: false }),
-      });
-      if (el.currentTitle.textContent.includes('(TMUX)')) {
-        setTimeout(async () => {
-          try {
-            const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/screen`);
-            if (res.ok) {
-              const data = await res.json();
-              if (data.supported) el.spectatorPane.textContent = data.screen || '(空画布)';
-            }
-          } catch {}
-        }, 80);
-      }
-    }
-
-    el.spectatorPane.addEventListener('keydown', (e) => {
-      if (!state.selectedId || state.selectedStatus !== 'active' || state.viewMode !== 'spectator') return;
-      let seq = null;
-      let immediate = false;
-      if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
-        const code = e.key.toLowerCase().charCodeAt(0);
-        if (code >= 97 && code <= 122) {
-          seq = String.fromCharCode(code - 96);
-          immediate = true;
-        }
-      } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-        const keyMap = {
-          Escape: '\x1b',
-          Enter: '\r',
-          Backspace: '\x7f',
-          Tab: '\t',
-          ArrowUp: '\x1b[A',
-          ArrowDown: '\x1b[B',
-          ArrowRight: '\x1b[C',
-          ArrowLeft: '\x1b[D',
-          Home: '\x1b[H',
-          End: '\x1b[F',
-          PageUp: '\x1b[5~',
-          PageDown: '\x1b[6~',
-          Delete: '\x1b[3~',
-        };
-        if (keyMap[e.key] !== undefined) {
-          seq = keyMap[e.key];
-          immediate = (e.key === 'Escape' || e.key === 'Enter');
-        } else if (e.key.length === 1) {
-          seq = e.key;
-        }
-      }
-      if (seq === null) return;
-      e.preventDefault();
-      termKeyBuf += seq;
-      if (immediate || termKeyBuf.length >= 64) {
-        flushTermKeyBuf();
-      } else if (!termKeyTimer) {
-        termKeyTimer = setTimeout(flushTermKeyBuf, 120);
-      }
+    el.spectatorPane.addEventListener('click', () => {
+      if (xtermTerm) xtermTerm.focus();
     });
-
-    el.spectatorPane.addEventListener('click', () => el.spectatorPane.focus());
 
     fetchSessions();
     setInterval(fetchSessions, 3000);

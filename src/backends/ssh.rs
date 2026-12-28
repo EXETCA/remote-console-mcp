@@ -472,6 +472,126 @@ impl ConsoleSession for SshSession {
         &self.target
     }
 
+    async fn open_tmux_pty_for_target(
+        &self,
+        tmux_target: &str,
+        cols: u32,
+        rows: u32,
+    ) -> Result<crate::session::TmuxPtyStream, String> {
+        let trimmed = tmux_target.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '%'))
+        {
+            return Err("Invalid tmux target".to_string());
+        }
+
+        let mut channel = self
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("Failed to open SSH PTY channel: {}", e))?;
+
+        let cols = cols.clamp(20, 500);
+        let rows = rows.clamp(5, 200);
+        channel
+            .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
+            .await
+            .map_err(|e| format!("Failed to request PTY for tmux attach: {}", e))?;
+
+        let attach_cmd = if trimmed.starts_with('%') {
+            format!(
+                "S=$(tmux display-message -p -t '{t}' '#{{session_name}}' 2>/dev/null); if [ -n \"$S\" ]; then exec tmux attach-session -t \"$S\" \\; select-pane -t '{t}'; else exec tmux attach-session; fi",
+                t = trimmed
+            )
+        } else if let Some((sess, rest)) = trimmed.split_once(':') {
+            if rest.contains('.') {
+                let win = rest.split('.').next().unwrap_or("0");
+                format!(
+                    "exec tmux attach-session -t '{s}' \\; select-window -t '{s}:{w}' \\; select-pane -t '{t}'",
+                    s = sess,
+                    w = win,
+                    t = trimmed
+                )
+            } else {
+                format!(
+                    "exec tmux attach-session -t '{s}' \\; select-window -t '{t}'",
+                    s = sess,
+                    t = trimmed
+                )
+            }
+        } else {
+            format!("exec tmux attach-session -t '{}'", trimmed)
+        };
+
+        channel
+            .exec(true, attach_cmd.as_bytes())
+            .await
+            .map_err(|e| format!("Failed to exec tmux attach: {}", e))?;
+
+        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (resize_tx, mut resize_rx) = mpsc::channel::<(u32, u32)>(32);
+        let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (close_tx, mut close_rx) = oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut close_rx => {
+                        let _ = channel.eof().await;
+                        let _ = channel.close().await;
+                        break;
+                    }
+                    maybe_in = input_rx.recv() => {
+                        match maybe_in {
+                            Some(bytes) => {
+                                if channel.data(&bytes[..]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => {
+                                let _ = channel.eof().await;
+                                let _ = channel.close().await;
+                                break;
+                            }
+                        }
+                    }
+                    maybe_rs = resize_rx.recv() => {
+                        if let Some((c, r)) = maybe_rs {
+                            let _ = channel.window_change(c.clamp(20, 500), r.clamp(5, 200), 0, 0).await;
+                        }
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(ChannelMsg::Data { data }) => {
+                                if output_tx.send(data.to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                if output_tx.send(data.to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(crate::session::TmuxPtyStream {
+            input_tx,
+            resize_tx,
+            output_rx,
+            close_tx,
+        })
+    }
+
     async fn open_tmux_attach(
         &self,
         tmux_target: &str,
