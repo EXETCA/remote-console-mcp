@@ -1939,7 +1939,8 @@
         const ownedBadge = item.owned
           ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(56,139,253,0.2);color:#58a6ff;">本会话</span>'
           : '';
-        const mounted = state.sessions.find(s => s.status === 'active' && s.session_type === 'tmux' && s.target.endsWith(' · ' + item.target));
+        const activeList = state.active || [];
+        const mounted = activeList.find(s => s.status === 'active' && s.session_type === 'tmux' && (s.target || '').endsWith(' · ' + item.target));
         const actionBtns = mounted
           ? `<button class="primary tmux-jump-card-btn" data-sid="${escapeHtml(mounted.session_id)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;" title="已挂载为 ${escapeHtml(mounted.session_id)}，点击切换过去">已挂载 · 切换</button>`
           : `<button class="primary tmux-attach-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;" title="将此 TMUX 窗口挂载为左侧活动会话，供 AI 与人工独立操作">挂载会话</button><button class="danger tmux-kill-win-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;">关闭</button>`;
