@@ -55,13 +55,21 @@ pub fn web_router(sessions: Arc<SessionManager>, profiles: Arc<ProfileStore>) ->
         .route("/api/sessions/{id}/export", get(api_export_session))
         .route("/api/sessions/{id}/fs/list", get(api_fs_list))
         .route("/api/sessions/{id}/fs/file", get(api_fs_read).post(api_fs_write))
+        .route("/api/sessions/{id}/tmux", get(api_tmux_list))
+        .route("/api/sessions/{id}/tmux/new", post(api_tmux_new))
+        .route("/api/sessions/{id}/tmux/capture", get(api_tmux_capture))
+        .route("/api/sessions/{id}/tmux/send", post(api_tmux_send))
+        .route("/api/sessions/{id}/tmux/kill", post(api_tmux_kill))
         .route("/api/archives", get(api_list_archives))
         .route("/api/archives/search", get(api_search_archives))
         .route("/api/archives/{archive_id}", get(api_read_archive))
         .route("/api/archives/{archive_id}/export", get(api_export_archive))
         .route("/api/profiles", get(api_list_profiles).post(api_save_profile))
+        .route("/api/profiles/import-ssh", post(api_import_ssh_profiles))
         .route("/api/profiles/{name}", delete(api_delete_profile))
         .route("/api/profiles/{name}/connect", post(api_connect_profile))
+        .route("/api/ssh-config", get(api_list_ssh_config))
+        .route("/api/serial-ports", get(api_list_serial_ports))
         .route("/api/watchers", get(api_list_watchers).post(api_add_watcher))
         .route("/api/watchers/{id}", delete(api_delete_watcher))
         .route("/api/alerts", get(api_list_alerts))
@@ -533,6 +541,234 @@ pub struct ConnectProfileRequest {
     pub session_name: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SshConfigHost {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub private_key_path: Option<String>,
+}
+
+fn user_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+}
+
+fn expand_tilde(raw: &str, home: Option<&std::path::Path>) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if let Some(h) = home {
+        if trimmed == "~" {
+            return h.to_string_lossy().to_string();
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+            return h.join(rest).to_string_lossy().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn find_ssh_config_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("MCP_SSH_CONFIG_PATH") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(h) = user_home_dir() {
+        let pb = h.join(".ssh").join("config");
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    // Windows Service (LocalSystem) fallback: scan C:\Users\<user>\.ssh\config
+    if let Ok(entries) = std::fs::read_dir(r"C:\Users") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if matches!(s.as_ref(), "Public" | "Default" | "Default User" | "All Users") {
+                continue;
+            }
+            let pb = entry.path().join(".ssh").join("config");
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    None
+}
+
+fn parse_ssh_config_hosts() -> (Option<String>, Vec<SshConfigHost>) {
+    let Some(cfg_path) = find_ssh_config_path() else {
+        return (None, Vec::new());
+    };
+    let home = cfg_path
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf())
+        .or_else(user_home_dir);
+    let path_str = Some(cfg_path.to_string_lossy().to_string());
+    let Ok(content) = std::fs::read_to_string(&cfg_path) else {
+        return (path_str, Vec::new());
+    };
+
+    #[derive(Default)]
+    struct Block {
+        aliases: Vec<String>,
+        hostname: Option<String>,
+        port: Option<u16>,
+        user: Option<String>,
+        identity_file: Option<String>,
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut cur: Option<Block> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
+        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = parts.next().unwrap_or("").trim().trim_start_matches('=').trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+
+        if key == "host" {
+            if let Some(b) = cur.take() {
+                blocks.push(b);
+            }
+            let aliases = val
+                .split_whitespace()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>();
+            cur = Some(Block {
+                aliases,
+                ..Default::default()
+            });
+        } else if let Some(b) = cur.as_mut() {
+            match key.as_str() {
+                "hostname" => b.hostname = Some(val.trim_matches('"').to_string()),
+                "port" => b.port = val.parse::<u16>().ok(),
+                "user" => b.user = Some(val.trim_matches('"').to_string()),
+                "identityfile" => {
+                    if b.identity_file.is_none() {
+                        b.identity_file = Some(expand_tilde(val, home.as_deref()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(b) = cur.take() {
+        blocks.push(b);
+    }
+
+    let mut out = Vec::new();
+    for b in blocks {
+        for alias in &b.aliases {
+            if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
+                continue;
+            }
+            out.push(SshConfigHost {
+                name: alias.clone(),
+                host: b.hostname.clone().unwrap_or_else(|| alias.clone()),
+                port: b.port.unwrap_or(22),
+                user: b.user.clone(),
+                private_key_path: b.identity_file.clone(),
+            });
+        }
+    }
+    (path_str, out)
+}
+
+async fn api_list_serial_ports() -> Json<serde_json::Value> {
+    let mut items = Vec::new();
+    if let Ok(available) = serialport::available_ports() {
+        for p in available {
+            let desc = match p.port_type {
+                serialport::SerialPortType::UsbPort(info) => {
+                    let prod = info.product.unwrap_or_default();
+                    let mfg = info.manufacturer.unwrap_or_default();
+                    let label_part = [mfg, prod]
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if label_part.is_empty() {
+                        format!("{} (USB {:04x}:{:04x})", p.port_name, info.vid, info.pid)
+                    } else {
+                        format!("{} ({})", p.port_name, label_part)
+                    }
+                }
+                serialport::SerialPortType::BluetoothPort => {
+                    format!("{} (Bluetooth)", p.port_name)
+                }
+                serialport::SerialPortType::PciPort => format!("{} (PCI)", p.port_name),
+                serialport::SerialPortType::Unknown => p.port_name.clone(),
+            };
+            items.push(json!({ "port": p.port_name, "label": desc }));
+        }
+    }
+    if items.is_empty() {
+        for port in crate::backends::serial::list_serial_ports() {
+            items.push(json!({ "port": port, "label": port }));
+        }
+    }
+    Json(json!({ "ports": items }))
+}
+
+async fn api_list_ssh_config() -> Json<serde_json::Value> {
+    let (path, hosts) = parse_ssh_config_hosts();
+    Json(json!({
+        "path": path,
+        "hosts": hosts,
+    }))
+}
+
+async fn api_import_ssh_profiles(State(st): State<WebState>) -> Response {
+    let (path, hosts) = parse_ssh_config_hosts();
+    let mut imported = 0usize;
+    let mut names = Vec::new();
+    for h in hosts {
+        let existing_pw = st.profiles.get(&h.name).await.and_then(|p| p.password);
+        let profile = DeviceProfile {
+            name: h.name.clone(),
+            session_type: "ssh".to_string(),
+            description: Some("Imported from .ssh/config".to_string()),
+            host: Some(h.host),
+            port: Some(h.port),
+            user: h.user,
+            password: existing_pw,
+            private_key_path: h.private_key_path,
+            path: None,
+            baud: None,
+            data_bits: None,
+            parity: None,
+            stop_bits: None,
+            flow_control: None,
+            command: None,
+            args: None,
+            cwd: None,
+            source_label: None,
+        };
+        if let Err(e) = st.profiles.upsert(profile).await {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+        imported += 1;
+        names.push(h.name);
+    }
+    Json(json!({
+        "path": path,
+        "imported": imported,
+        "names": names,
+    }))
+    .into_response()
+}
+
 async fn api_connect_profile(
     State(st): State<WebState>,
     Path(name): Path<String>,
@@ -715,4 +951,215 @@ fn encode_text_with_label(text: &str, label: Option<&str>) -> Vec<u8> {
     }
     let (cow, _, _) = enc.encode(text);
     cow.into_owned()
+}
+
+fn validate_tmux_target_web(s: &str) -> Result<String, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("Invalid tmux target".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '%'))
+    {
+        return Err("tmux target contains unsupported characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn run_tmux_cmd_web(st: &WebState, id: &str, cmd: &str, wait_ms: u64) -> Result<String, String> {
+    let sess_arc = st.sessions.get(id).await?;
+    let mut guard = sess_arc.lock().await;
+    guard.send(cmd.as_bytes()).await?;
+    let bytes = guard.read(wait_ms).await.unwrap_or_default();
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Response {
+    let owned = st.sessions.list_owned_tmux_sessions(&id).await;
+    let cmd = concat!(
+        "echo __TMUX_LS__; tmux ls -F \"#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
+        "echo __TMUX_WIN__; tmux list-windows -a -F \"#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true; ",
+        "echo __TMUX_END__\n"
+    );
+    match run_tmux_cmd_web(&st, &id, cmd, 700).await {
+        Ok(raw) => {
+            let mut sessions = Vec::new();
+            let mut windows = Vec::new();
+            let mut mode = 0u8;
+            for line in raw.lines() {
+                let l = line.trim();
+                if l == "__TMUX_LS__" {
+                    mode = 1;
+                    continue;
+                } else if l == "__TMUX_WIN__" {
+                    mode = 2;
+                    continue;
+                } else if l == "__TMUX_END__" {
+                    break;
+                }
+                if mode == 1 {
+                    let p: Vec<&str> = l.split('|').collect();
+                    if p.len() >= 3 && !p[0].is_empty() && !p[0].contains("echo ") {
+                        let name = p[0].to_string();
+                        sessions.push(json!({
+                            "name": name,
+                            "windows": p[1].parse::<u32>().unwrap_or(1),
+                            "attached": p[2] != "0",
+                            "owned": owned.contains(&name),
+                        }));
+                    }
+                } else if mode == 2 {
+                    let p: Vec<&str> = l.split('|').collect();
+                    if p.len() >= 5 && !p[0].is_empty() && !p[0].contains("echo ") {
+                        windows.push(json!({
+                            "session": p[0],
+                            "index": p[1],
+                            "name": p[2],
+                            "active": p[3] == "1",
+                            "command": p[4],
+                            "target": format!("{}:{}", p[0], p[1]),
+                        }));
+                    }
+                }
+            }
+            Json(json!({ "sessions": sessions, "windows": windows })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebTmuxNewReq {
+    tmux_session: Option<String>,
+    pane_name: String,
+    command: Option<String>,
+}
+
+async fn api_tmux_new(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Json(req): Json<WebTmuxNewReq>,
+) -> Response {
+    let sess_name = match validate_tmux_target_web(req.tmux_session.as_deref().unwrap_or("mcp")) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let pane_name = match validate_tmux_target_web(&req.pane_name) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let init_cmd = req
+        .command
+        .as_deref()
+        .map(|c| format!(" '{}'", c.replace('\'', "'\\''")))
+        .unwrap_or_default();
+    let cmd = format!(
+        "if tmux has-session -t {s} 2>/dev/null; then tmux new-window -d -t {s} -n {w}{c}; else tmux new-session -d -s {s} -n {w}{c}; fi; echo __TMUX_READY__\n",
+        s = sess_name,
+        w = pane_name,
+        c = init_cmd
+    );
+    match run_tmux_cmd_web(&st, &id, &cmd, 700).await {
+        Ok(_) => {
+            st.sessions.track_tmux_session(&id, &sess_name).await;
+            Json(json!({ "status": "ok", "target": format!("{}:{}", sess_name, pane_name) })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebTmuxCaptureQuery {
+    target: String,
+    lines: Option<u32>,
+}
+
+async fn api_tmux_capture(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Query(q): Query<WebTmuxCaptureQuery>,
+) -> Response {
+    let target = match validate_tmux_target_web(&q.target) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let lines = q.lines.unwrap_or(120).clamp(10, 500);
+    let cmd = format!(
+        "echo __CAP_BEGIN__; tmux capture-pane -t {} -p -S -{} 2>/dev/null || true; echo __CAP_END__\n",
+        target, lines
+    );
+    match run_tmux_cmd_web(&st, &id, &cmd, 700).await {
+        Ok(raw) => {
+            let mut out = String::new();
+            let mut in_cap = false;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t == "__CAP_BEGIN__" {
+                    in_cap = true;
+                    continue;
+                }
+                if t == "__CAP_END__" {
+                    break;
+                }
+                if in_cap {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            Json(json!({ "target": target, "output": out })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebTmuxSendReq {
+    target: String,
+    command: String,
+}
+
+async fn api_tmux_send(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Json(req): Json<WebTmuxSendReq>,
+) -> Response {
+    let target = match validate_tmux_target_web(&req.target) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let escaped = req.command.replace('\'', "'\\''");
+    let cmd = format!("tmux send-keys -t {} '{}' C-m\n", target, escaped);
+    match run_tmux_cmd_web(&st, &id, &cmd, 400).await {
+        Ok(_) => Json(json!({ "status": "ok", "target": target })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebTmuxKillReq {
+    target: String,
+    kind: Option<String>,
+}
+
+async fn api_tmux_kill(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Json(req): Json<WebTmuxKillReq>,
+) -> Response {
+    let target = match validate_tmux_target_web(&req.target) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let is_session = req.kind.as_deref() == Some("session") || !target.contains(':');
+    let cmd = if is_session {
+        st.sessions.untrack_tmux_session(&id, &target).await;
+        format!("tmux kill-session -t {} 2>/dev/null || true\n", target)
+    } else {
+        format!("tmux kill-window -t {} 2>/dev/null || true\n", target)
+    };
+    match run_tmux_cmd_web(&st, &id, &cmd, 400).await {
+        Ok(_) => Json(json!({ "status": "killed", "target": target })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }

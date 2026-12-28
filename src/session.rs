@@ -236,6 +236,7 @@ pub struct SessionEntry {
     pub last_read_event_id: AtomicU64,
     pub out_tail: Mutex<String>,
     pub active_waiters: AtomicUsize,
+    pub owned_tmux_sessions: Mutex<std::collections::HashSet<String>>,
 }
 
 pub struct HistoryBuffer {
@@ -376,6 +377,7 @@ impl SessionManager {
             last_read_event_id: AtomicU64::new(0),
             out_tail: Mutex::new(String::new()),
             active_waiters: AtomicUsize::new(0),
+            owned_tmux_sessions: Mutex::new(std::collections::HashSet::new()),
         });
         self.sessions.write().await.insert(id.clone(), entry);
         if self.output_pump_mode == OutputPumpMode::On {
@@ -405,6 +407,7 @@ impl SessionManager {
             last_read_event_id: AtomicU64::new(0),
             out_tail: Mutex::new(String::new()),
             active_waiters: AtomicUsize::new(0),
+            owned_tmux_sessions: Mutex::new(std::collections::HashSet::new()),
         });
         self.sessions.write().await.insert(id.clone(), entry);
         self.record_event(
@@ -1091,6 +1094,36 @@ impl SessionManager {
         Err(format!("Unknown session_id: '{}'", session_id))
     }
 
+    pub async fn track_tmux_session(&self, session_id: &str, tmux_sess: &str) {
+        if let Some(entry) = self.sessions.read().await.get(session_id).cloned() {
+            entry
+                .owned_tmux_sessions
+                .lock()
+                .await
+                .insert(tmux_sess.to_string());
+        }
+    }
+
+    pub async fn untrack_tmux_session(&self, session_id: &str, tmux_sess: &str) {
+        if let Some(entry) = self.sessions.read().await.get(session_id).cloned() {
+            entry.owned_tmux_sessions.lock().await.remove(tmux_sess);
+        }
+    }
+
+    pub async fn list_owned_tmux_sessions(&self, session_id: &str) -> Vec<String> {
+        if let Some(entry) = self.sessions.read().await.get(session_id).cloned() {
+            entry
+                .owned_tmux_sessions
+                .lock()
+                .await
+                .iter()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub async fn remove_and_close(&self, session_id: &str) -> Result<(), String> {
         self.remove_and_close_with_actor(session_id, "ai").await
     }
@@ -1100,6 +1133,18 @@ impl SessionManager {
         session_id: &str,
         actor: &str,
     ) -> Result<(), String> {
+        self.remove_and_close_with_tmux(session_id, actor, &[], false)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn remove_and_close_with_tmux(
+        &self,
+        session_id: &str,
+        actor: &str,
+        kill_tmux_sessions: &[String],
+        cleanup_owned_tmux: bool,
+    ) -> Result<Vec<String>, String> {
         let entry = self
             .sessions
             .write()
@@ -1113,10 +1158,47 @@ impl SessionManager {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(400), handle).await;
         }
 
+        let mut to_kill: Vec<String> = kill_tmux_sessions.to_vec();
+        if cleanup_owned_tmux {
+            let guard = entry.owned_tmux_sessions.lock().await;
+            for s in guard.iter() {
+                if !to_kill.contains(s) {
+                    to_kill.push(s.clone());
+                }
+            }
+        }
+
         let close_res = {
             let mut sess = entry.session.lock().await;
+            if !to_kill.is_empty() {
+                let kill_cmds: Vec<String> = to_kill
+                    .iter()
+                    .map(|s| format!("tmux kill-session -t {} 2>/dev/null || true", s))
+                    .collect();
+                let payload = format!("{}\n", kill_cmds.join("; "));
+                let _ = sess.send(payload.as_bytes()).await;
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
             sess.close().await
         };
+
+        if !to_kill.is_empty() {
+            let mut hist = entry.history.lock().await;
+            hist.push_bounded(
+                SessionEvent {
+                    id: entry.next_event_id.fetch_add(1, Ordering::Relaxed),
+                    timestamp: Utc::now(),
+                    actor: actor.to_string(),
+                    direction: "info".to_string(),
+                    kind: "tmux_cleanup".to_string(),
+                    content: format!("Killed selected tmux session(s): {}", to_kill.join(", ")),
+                    byte_len: 0,
+                    raw_hex: None,
+                },
+                MAX_HISTORY_EVENTS,
+                MAX_HISTORY_BYTES,
+            );
+        }
 
         let close_event = SessionEvent {
             id: entry.next_event_id.fetch_add(1, Ordering::Relaxed),
@@ -1178,7 +1260,7 @@ impl SessionManager {
         }
         closed.push_back(archived);
 
-        close_res
+        close_res.map(|()| to_kill)
     }
 
     pub async fn list(&self) -> Vec<SessionSummary> {

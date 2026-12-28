@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use russh::client;
-use russh::keys::{PrivateKeyWithHashAlg, decode_secret_key, load_secret_key};
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, decode_secret_key, load_secret_key};
 use russh::{ChannelMsg, Disconnect};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tracing::{debug, warn};
@@ -60,8 +60,52 @@ pub struct SshSession {
 }
 
 impl SshSession {
+    async fn try_publickey_auth(
+        handle: &mut client::Handle<SshClientHandler>,
+        user: &str,
+        key: PrivateKey,
+    ) -> Result<bool, String> {
+        let key = Arc::new(key);
+        let best_hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
+        let mut algs: Vec<Option<HashAlg>> = vec![best_hash];
+        if key.algorithm().is_rsa() {
+            for candidate in [Some(HashAlg::Sha512), Some(HashAlg::Sha256), None] {
+                if !algs.contains(&candidate) {
+                    algs.push(candidate);
+                }
+            }
+        }
+        let mut last_err = None;
+        for alg in algs {
+            match handle
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key.clone(), alg))
+                .await
+            {
+                Ok(res) if res.success() => return Ok(true),
+                Ok(_) => {}
+                Err(e) => {
+                    last_err = Some(format!("SSH publickey auth error ({:?}): {}", alg, e));
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub async fn connect(mut params: SshConnectParams) -> Result<Self, String> {
-        apply_ssh_config_defaults(&mut params);
+        let mut candidate_keys = apply_ssh_config_defaults(&mut params);
+        if let Some(explicit) = &params.private_key_path {
+            let exp = expand_tilde(explicit);
+            if !exp.is_empty() && !candidate_keys.contains(&exp) {
+                candidate_keys.insert(0, exp);
+            }
+        }
+        if params.user.trim().is_empty() {
+            params.user = "root".to_string();
+        }
         let target = format!("{}@{}:{}", params.user, params.host, params.port);
 
         let mut config = client::Config::default();
@@ -80,76 +124,119 @@ impl SshSession {
         .map_err(|e| format!("SSH connect error to {}: {}", addr, e))?;
 
         let mut authed = false;
+        let mut auth_notes: Vec<String> = Vec::new();
+        let passphrase = params
+            .key_passphrase
+            .as_deref()
+            .or(params.password.as_deref());
 
         if let Some(pem) = &params.private_key_pem {
-            let key = decode_secret_key(pem, params.key_passphrase.as_deref())
+            let key = decode_secret_key(pem, passphrase)
                 .map_err(|e| format!("Failed to decode private_key_pem: {}", e))?;
-            let hash_alg = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
-            let res = handle
-                .authenticate_publickey(
-                    &params.user,
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-                )
-                .await
-                .map_err(|e| format!("SSH publickey auth error: {}", e))?;
-            authed = res.success();
-        } else if let Some(path) = &params.private_key_path {
-            let expanded = expand_tilde(path);
-            let key = load_secret_key(&expanded, params.key_passphrase.as_deref())
-                .map_err(|e| format!("Failed to load private key '{}': {}", expanded, e))?;
-            let hash_alg = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
-            let res = handle
-                .authenticate_publickey(
-                    &params.user,
-                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-                )
-                .await
-                .map_err(|e| format!("SSH publickey auth error: {}", e))?;
-            authed = res.success();
+            match Self::try_publickey_auth(&mut handle, &params.user, key).await {
+                Ok(true) => authed = true,
+                Ok(false) => auth_notes.push("private_key_pem rejected".to_string()),
+                Err(e) => auth_notes.push(e),
+            }
         }
 
         if !authed {
-            if let Some(password) = &params.password {
-                let res = handle
-                    .authenticate_password(&params.user, password)
-                    .await
-                    .map_err(|e| format!("SSH password auth error: {}", e))?;
-                authed = res.success();
-
-                if !authed {
-                    let mut kbi = handle
-                        .authenticate_keyboard_interactive_start(&params.user, None::<String>)
-                        .await
-                        .map_err(|e| format!("SSH keyboard-interactive auth error: {}", e))?;
-                    loop {
-                        match kbi {
-                            client::KeyboardInteractiveAuthResponse::Success => {
-                                authed = true;
-                                break;
-                            }
-                            client::KeyboardInteractiveAuthResponse::Failure { .. } => {
-                                break;
-                            }
-                            client::KeyboardInteractiveAuthResponse::InfoRequest {
-                                prompts,
-                                ..
-                            } => {
-                                let responses = vec![password.clone(); prompts.len()];
-                                kbi = handle
-                                    .authenticate_keyboard_interactive_respond(responses)
-                                    .await
-                                    .map_err(|e| {
-                                        format!("SSH keyboard-interactive respond error: {}", e)
-                                    })?;
-                            }
+            for key_path in &candidate_keys {
+                if !std::path::Path::new(key_path).is_file() {
+                    continue;
+                }
+                match load_secret_key(key_path, passphrase) {
+                    Ok(key) => match Self::try_publickey_auth(&mut handle, &params.user, key).await {
+                        Ok(true) => {
+                            authed = true;
+                            break;
                         }
+                        Ok(false) => auth_notes.push(format!("key '{}' rejected", key_path)),
+                        Err(e) => auth_notes.push(format!("key '{}': {}", key_path, e)),
+                    },
+                    Err(e) => {
+                        if params.private_key_path.is_some()
+                            && expand_tilde(params.private_key_path.as_deref().unwrap_or(""))
+                                == *key_path
+                        {
+                            return Err(format!(
+                                "Failed to load private key '{}': {}",
+                                key_path, e
+                            ));
+                        }
+                        auth_notes.push(format!("skip key '{}': {}", key_path, e));
                     }
                 }
             }
         }
 
         if !authed {
-            return Err(format!("SSH authentication failed for {}", target));
+            if let Some(password) = &params.password {
+                if !password.is_empty() {
+                    match handle.authenticate_password(&params.user, password).await {
+                        Ok(res) if res.success() => authed = true,
+                        Ok(_) => auth_notes.push("password rejected".to_string()),
+                        Err(e) => auth_notes.push(format!("password auth error: {}", e)),
+                    }
+                }
+
+                if !authed {
+                    match handle
+                        .authenticate_keyboard_interactive_start(&params.user, None::<String>)
+                        .await
+                    {
+                        Ok(mut kbi) => loop {
+                            match kbi {
+                                client::KeyboardInteractiveAuthResponse::Success => {
+                                    authed = true;
+                                    break;
+                                }
+                                client::KeyboardInteractiveAuthResponse::Failure { .. } => {
+                                    auth_notes.push("keyboard-interactive rejected".to_string());
+                                    break;
+                                }
+                                client::KeyboardInteractiveAuthResponse::InfoRequest {
+                                    prompts,
+                                    ..
+                                } => {
+                                    let responses = vec![password.clone(); prompts.len()];
+                                    match handle
+                                        .authenticate_keyboard_interactive_respond(responses)
+                                        .await
+                                    {
+                                        Ok(next) => kbi = next,
+                                        Err(e) => {
+                                            auth_notes.push(format!(
+                                                "keyboard-interactive respond error: {}",
+                                                e
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        Err(e) => auth_notes.push(format!("keyboard-interactive error: {}", e)),
+                    }
+                }
+            }
+        }
+
+        if !authed {
+            if let Ok(res) = handle.authenticate_none(&params.user).await {
+                if res.success() {
+                    authed = true;
+                }
+            }
+        }
+
+        if !authed {
+            let detail = if auth_notes.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", auth_notes.join("; "))
+            };
+            return Err(format!("SSH authentication failed for {}{}", target, detail));
         }
 
         let mut channel = handle
@@ -653,105 +740,159 @@ fn windows_parent_dir(path: &str) -> Option<String> {
     }
 }
 
+fn find_user_ssh_dir() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("MCP_SSH_CONFIG_PATH") {
+        let pb = std::path::PathBuf::from(p);
+        if let Some(parent) = pb.parent() {
+            if parent.is_dir() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let ssh_dir = std::path::PathBuf::from(home).join(".ssh");
+        if ssh_dir.is_dir() {
+            return Some(ssh_dir);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(r"C:\Users") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if matches!(s.as_ref(), "Public" | "Default" | "Default User" | "All Users") {
+                continue;
+            }
+            let ssh_dir = entry.path().join(".ssh");
+            if ssh_dir.join("config").is_file() || ssh_dir.is_dir() {
+                return Some(ssh_dir);
+            }
+        }
+    }
+    None
+}
+
 fn expand_tilde(path: &str) -> String {
-    let trimmed = path.trim();
+    let trimmed = path.trim().trim_matches('"').trim_matches('\'');
     if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
-        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-            return std::path::PathBuf::from(home)
-                .join(rest)
-                .to_string_lossy()
-                .into_owned();
+        if let Some(home) = find_user_ssh_dir()
+            .and_then(|d| d.parent().map(|p| p.to_path_buf()))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(std::path::PathBuf::from)
+            })
+        {
+            return home.join(rest).to_string_lossy().into_owned();
         }
     }
     trimmed.to_string()
 }
 
-fn apply_ssh_config_defaults(params: &mut SshConnectParams) {
-    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
-        return;
+fn apply_ssh_config_defaults(params: &mut SshConnectParams) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let Some(ssh_dir) = find_user_ssh_dir() else {
+        return keys;
     };
-    let cfg_path = std::path::PathBuf::from(home).join(".ssh").join("config");
-    let Ok(content) = std::fs::read_to_string(&cfg_path) else {
-        return;
-    };
-
-    #[derive(Default)]
-    struct HostBlock {
-        patterns: Vec<String>,
-        hostname: Option<String>,
-        user: Option<String>,
-        port: Option<u16>,
-        identity_file: Option<String>,
-    }
-
-    let mut blocks: Vec<HostBlock> = Vec::new();
-    let mut cur: Option<HostBlock> = None;
-
-    for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
+    let cfg_path = ssh_dir.join("config");
+    if let Ok(content) = std::fs::read_to_string(&cfg_path) {
+        #[derive(Default)]
+        struct HostBlock {
+            patterns: Vec<String>,
+            hostname: Option<String>,
+            user: Option<String>,
+            port: Option<u16>,
+            identity_files: Vec<String>,
         }
-        let mut parts = line.splitn(2, char::is_whitespace);
-        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-        let val = parts.next().unwrap_or("").trim().trim_matches('"').to_string();
-        if val.is_empty() {
-            continue;
-        }
-        if key == "host" {
-            if let Some(b) = cur.take() {
-                blocks.push(b);
+
+        let mut blocks: Vec<HostBlock> = Vec::new();
+        let mut cur: Option<HostBlock> = None;
+
+        for raw_line in content.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
             }
-            cur = Some(HostBlock {
-                patterns: val.split_whitespace().map(|s| s.to_string()).collect(),
-                ..Default::default()
-            });
-        } else if let Some(b) = cur.as_mut() {
-            match key.as_str() {
-                "hostname" => b.hostname = Some(val),
-                "user" => b.user = Some(val),
-                "port" => b.port = val.parse::<u16>().ok(),
-                "identityfile" => {
-                    if b.identity_file.is_none() {
-                        b.identity_file = Some(val);
+            let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
+            let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let val = parts
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('=')
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            if val.is_empty() {
+                continue;
+            }
+            if key == "host" {
+                if let Some(b) = cur.take() {
+                    blocks.push(b);
+                }
+                cur = Some(HostBlock {
+                    patterns: val.split_whitespace().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                });
+            } else if let Some(b) = cur.as_mut() {
+                match key.as_str() {
+                    "hostname" => b.hostname = Some(val),
+                    "user" => b.user = Some(val),
+                    "port" => b.port = val.parse::<u16>().ok(),
+                    "identityfile" => b.identity_files.push(val),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(b) = cur.take() {
+            blocks.push(b);
+        }
+
+        let target_host = params.host.trim().to_string();
+        for b in blocks {
+            let matches_host = b.patterns.iter().any(|p| p == &target_host);
+            let matches_hostname = b.hostname.as_deref() == Some(target_host.as_str());
+            let is_wildcard = b.patterns.iter().any(|p| p == "*");
+            if matches_host || matches_hostname || is_wildcard {
+                if matches_host {
+                    if let Some(hn) = b.hostname {
+                        params.host = hn;
                     }
                 }
-                _ => {}
+                if params.user.trim().is_empty() {
+                    if let Some(u) = b.user {
+                        params.user = u;
+                    }
+                }
+                if params.port == 22 {
+                    if let Some(p) = b.port {
+                        params.port = p;
+                    }
+                }
+                for id_file in b.identity_files {
+                    let expanded = expand_tilde(&id_file);
+                    if !expanded.is_empty() && !keys.contains(&expanded) {
+                        keys.push(expanded);
+                    }
+                }
+                if params.private_key_path.is_none() && params.private_key_pem.is_none() {
+                    if let Some(first) = keys.first() {
+                        params.private_key_path = Some(first.clone());
+                    }
+                }
             }
         }
-    }
-    if let Some(b) = cur.take() {
-        blocks.push(b);
     }
 
-    let target_host = params.host.trim().to_string();
-    for b in blocks {
-        let matches_host = b.patterns.iter().any(|p| p == &target_host);
-        let matches_hostname = b.hostname.as_deref() == Some(target_host.as_str());
-        if matches_host || matches_hostname {
-            if matches_host {
-                if let Some(hn) = b.hostname {
-                    params.host = hn;
-                }
+    for default_name in ["id_ed25519", "id_ecdsa", "id_rsa", "id_dsa"] {
+        let p = ssh_dir.join(default_name);
+        if p.is_file() {
+            let s = p.to_string_lossy().into_owned();
+            if !keys.contains(&s) {
+                keys.push(s);
             }
-            if params.user.trim().is_empty() {
-                if let Some(u) = b.user {
-                    params.user = u;
-                }
-            }
-            if params.port == 22 {
-                if let Some(p) = b.port {
-                    params.port = p;
-                }
-            }
-            if params.private_key_path.is_none() && params.private_key_pem.is_none() {
-                if let Some(id_file) = b.identity_file {
-                    params.private_key_path = Some(expand_tilde(&id_file));
-                }
-            }
-            break;
         }
     }
+    keys
 }
 
 fn shell_quote(s: &str) -> String {

@@ -159,6 +159,10 @@ pub struct SessionWaitArgs {
 pub struct SessionCloseArgs {
     #[schemars(description = "Target session_id to close")]
     pub session_id: String,
+    #[schemars(description = "Optional list of specific tmux session names to kill before closing (selective cleanup)")]
+    pub kill_tmux_sessions: Option<Vec<String>>,
+    #[schemars(description = "If true, also kill tmux sessions created by this session via tmux_new_pane (default: false)")]
+    pub cleanup_owned_tmux: Option<bool>,
     #[schemars(description = "Optional agent identifier")]
     pub agent_id: Option<String>,
 }
@@ -189,6 +193,12 @@ pub struct SessionHistoryArgs {
     pub limit: Option<usize>,
     #[schemars(description = "Optional actor filter: ai, human, or system")]
     pub actor_filter: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TmuxListSessionsArgs {
+    #[schemars(description = "Target persistent session_id")]
+    pub session_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1414,7 +1424,7 @@ impl ConsoleMcpServer {
 
     #[tool(
         name = "session_close",
-        description = "Close a persistent session and release its underlying SSH/Telnet/Serial connection."
+        description = "Close a persistent session and release its underlying SSH/Telnet/Serial connection. Optionally kill selected tmux sessions (kill_tmux_sessions) or owned tmux sessions (cleanup_owned_tmux=true) without affecting other users' background tmux sessions."
     )]
     pub async fn session_close(
         &self,
@@ -1427,9 +1437,24 @@ impl ConsoleMcpServer {
         {
             return err_text(e);
         }
-        match self.sessions.remove_and_close(&args.session_id).await {
-            Ok(()) => ok_json(json!({
+        let mut kill_list = Vec::new();
+        if let Some(names) = &args.kill_tmux_sessions {
+            for n in names {
+                match validate_tmux_ident(n, "kill_tmux_sessions") {
+                    Ok(v) => kill_list.push(v),
+                    Err(e) => return err_text(e),
+                }
+            }
+        }
+        let cleanup_owned = args.cleanup_owned_tmux.unwrap_or(false);
+        match self
+            .sessions
+            .remove_and_close_with_tmux(&args.session_id, "ai", &kill_list, cleanup_owned)
+            .await
+        {
+            Ok(killed_tmux) => ok_json(json!({
                 "session_id": args.session_id,
+                "killed_tmux_sessions": killed_tmux,
                 "status": "closed"
             })),
             Err(e) => err_text(e),
@@ -1570,12 +1595,94 @@ impl ConsoleMcpServer {
         }
         let bytes = guard.read(800).await.unwrap_or_default();
         drop(guard);
+        self.sessions
+            .track_tmux_session(&args.session_id, &tmux_sess)
+            .await;
         let output = format_for_ai(&String::from_utf8_lossy(&bytes), None);
 
         ok_json(json!({
             "session_id": args.session_id,
+            "tmux_session": tmux_sess,
             "tmux_target": target,
+            "owned_auto_cleanup": true,
             "output": output
+        }))
+    }
+
+    #[tool(
+        name = "tmux_list_sessions",
+        description = "Run 'tmux ls' and 'tmux list-windows -a' to list all tmux sessions and map every window on the remote host."
+    )]
+    pub async fn tmux_list_sessions(
+        &self,
+        Parameters(args): Parameters<TmuxListSessionsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let sess_arc = match self.sessions.get(&args.session_id).await {
+            Ok(s) => s,
+            Err(e) => return err_text(e),
+        };
+        let owned = self.sessions.list_owned_tmux_sessions(&args.session_id).await;
+        let shell_cmd = concat!(
+            "echo __TMUX_LS__; tmux ls -F \"#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
+            "echo __TMUX_WIN__; tmux list-windows -a -F \"#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true; ",
+            "echo __TMUX_END__\n"
+        );
+        let mut guard = sess_arc.lock().await;
+        if let Err(e) = guard.send(shell_cmd.as_bytes()).await {
+            return err_text(e);
+        }
+        let bytes = guard.read(800).await.unwrap_or_default();
+        drop(guard);
+        let raw = format_for_ai(&String::from_utf8_lossy(&bytes), None);
+
+        let mut sessions_out = Vec::new();
+        let mut windows_out = Vec::new();
+        let mut mode = 0u8;
+        for line in raw.lines() {
+            let l = line.trim();
+            if l == "__TMUX_LS__" {
+                mode = 1;
+                continue;
+            } else if l == "__TMUX_WIN__" {
+                mode = 2;
+                continue;
+            } else if l == "__TMUX_END__" {
+                break;
+            }
+            if mode == 1 {
+                let parts: Vec<&str> = l.split('|').collect();
+                if parts.len() >= 3 && !parts[0].is_empty() && !parts[0].contains("echo ") {
+                    let name = parts[0].to_string();
+                    sessions_out.push(json!({
+                        "name": name,
+                        "windows": parts[1].parse::<u32>().unwrap_or(1),
+                        "attached": parts[2] != "0",
+                        "owned": owned.contains(&name),
+                    }));
+                }
+            } else if mode == 2 {
+                let parts: Vec<&str> = l.split('|').collect();
+                if parts.len() >= 5 && !parts[0].is_empty() && !parts[0].contains("echo ") {
+                    let sess_name = parts[0];
+                    let win_idx = parts[1];
+                    windows_out.push(json!({
+                        "session": sess_name,
+                        "index": win_idx,
+                        "name": parts[2],
+                        "active": parts[3] == "1",
+                        "command": parts[4],
+                        "target": format!("{}:{}", sess_name, win_idx),
+                    }));
+                }
+            }
+        }
+
+        ok_json(json!({
+            "session_id": args.session_id,
+            "owned_tmux_sessions": owned,
+            "sessions": sessions_out,
+            "windows": windows_out,
+            "raw_output": raw
         }))
     }
 

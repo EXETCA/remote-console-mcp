@@ -420,6 +420,7 @@
           </label>
           <button id="readNowBtn" disabled>读取输出</button>
           <button id="fsBtn" disabled title="浏览与编辑远端文件 (仅 SSH)">远端文件</button>
+          <button id="tmuxBtn" disabled title="管理远端 TMUX 会话与窗口映射 (自动运行 tmux ls)">TMUX (<span id="tmuxCount">0</span>)</button>
           <button id="exportLogBtn" disabled>导出 .log</button>
           <button id="alertsBtn" title="查看关键字告警">告警 (<span id="alertCount">0</span>)</button>
           <button id="closeSessBtn" class="danger" disabled>关闭会话</button>
@@ -489,11 +490,49 @@
         </div>
       </section>
 
+      <section id="tmuxModal" style="display:none;position:fixed;inset:48px;background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;z-index:52;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px rgba(0,0,0,0.6);">
+        <div style="padding:10px 14px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <strong>TMUX 会话与窗口映射 (tmux ls)</strong>
+          <input id="tmuxNewSessInput" type="text" placeholder="tmux 会话名 (默认 mcp)" style="width:150px;font-family:var(--mono);" />
+          <input id="tmuxNewPaneInput" type="text" placeholder="新窗口名 (如 build)" style="width:150px;font-family:var(--mono);" />
+          <input id="tmuxNewCmdInput" type="text" placeholder="初始命令 (可选)" style="flex:1;min-width:140px;font-family:var(--mono);" />
+          <button id="tmuxNewBtn" class="primary">+ 新建窗口</button>
+          <button id="tmuxRefreshBtn">刷新 tmux ls</button>
+          <button id="tmuxCloseBtn">关闭</button>
+        </div>
+        <div style="flex:1;display:grid;grid-template-columns:320px 1fr;overflow:hidden;">
+          <div id="tmuxList" style="border-right:1px solid var(--border);overflow:auto;padding:10px;display:flex;flex-direction:column;gap:8px;"></div>
+          <div style="display:flex;flex-direction:column;overflow:hidden;padding:10px;gap:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span id="tmuxTargetTitle" style="font-family:var(--mono);color:var(--text-muted);">未选择 TMUX 窗口 (点击左侧任意窗口连接查看)</span>
+              <div style="display:flex;gap:6px;">
+                <button id="tmuxCapBtn" disabled>刷新输出</button>
+                <button id="tmuxKillWinBtn" class="danger" disabled>关闭当前窗口</button>
+              </div>
+            </div>
+            <pre id="tmuxOutput" style="flex:1;margin:0;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:10px;font-family:var(--mono);font-size:12px;overflow:auto;white-space:pre-wrap;"></pre>
+            <div style="display:flex;gap:8px;">
+              <input id="tmuxCmdInput" type="text" placeholder="向当前映射的 TMUX 窗口发送命令..." style="flex:1;font-family:var(--mono);" disabled />
+              <button id="tmuxSendBtn" class="primary" disabled>发送</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section id="loginModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:60;align-items:center;justify-content:center;">
         <div style="width:460px;max-width:94vw;background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;padding:18px;display:flex;flex-direction:column;gap:10px;box-shadow:0 16px 48px rgba(0,0,0,0.6);">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong style="font-size:15px;">新建会话 / 本地登录（密码不经过 AI）</strong>
             <button id="loginCloseBtn">关闭</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:4px;padding:8px;border:1px solid var(--border);border-radius:6px;background:rgba(255,255,255,0.02);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <span style="font-size:12px;color:var(--text-muted);">从配置 / ~/.ssh/config 自动填充</span>
+              <button id="importSshBtn" type="button" style="font-size:11px;padding:2px 8px;">导入 .ssh 为一键预设</button>
+            </div>
+            <select id="loginQuickSource">
+              <option value="">-- 手动填写或选择已保存配置 / .ssh 主机 --</option>
+            </select>
           </div>
           <label style="display:flex;flex-direction:column;gap:4px;">连接类型
             <select id="loginType">
@@ -530,12 +569,28 @@
             </label>
           </div>
           <div id="loginFieldsSerial" style="display:none;flex-direction:column;gap:8px;">
+            <div style="display:flex;flex-direction:column;gap:4px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span>可用串口 (自动扫描)</span>
+                <button id="refreshSerialBtn" type="button" style="font-size:11px;padding:2px 8px;">刷新串口</button>
+              </div>
+              <select id="loginSerialSelect">
+                <option value="">-- 正在扫描串口... --</option>
+              </select>
+            </div>
             <div style="display:grid;grid-template-columns:1fr 130px;gap:8px;">
               <label style="display:flex;flex-direction:column;gap:4px;">串口设备
                 <input id="loginSerialPath" type="text" placeholder="COM14 或 /dev/ttyUSB0" />
               </label>
               <label style="display:flex;flex-direction:column;gap:4px;">波特率
-                <input id="loginBaud" type="number" value="115200" />
+                <input id="loginBaud" type="number" list="baudPresets" value="1500000" />
+                <datalist id="baudPresets">
+                  <option value="1500000"></option>
+                  <option value="115200"></option>
+                  <option value="921600"></option>
+                  <option value="57600"></option>
+                  <option value="9600"></option>
+                </datalist>
               </label>
             </div>
           </div>
@@ -623,6 +678,22 @@
       ctrlCBtn: document.getElementById('ctrlCBtn'),
       readNowBtn: document.getElementById('readNowBtn'),
       fsBtn: document.getElementById('fsBtn'),
+      tmuxBtn: document.getElementById('tmuxBtn'),
+      tmuxCount: document.getElementById('tmuxCount'),
+      tmuxModal: document.getElementById('tmuxModal'),
+      tmuxList: document.getElementById('tmuxList'),
+      tmuxTargetTitle: document.getElementById('tmuxTargetTitle'),
+      tmuxOutput: document.getElementById('tmuxOutput'),
+      tmuxCapBtn: document.getElementById('tmuxCapBtn'),
+      tmuxKillWinBtn: document.getElementById('tmuxKillWinBtn'),
+      tmuxCmdInput: document.getElementById('tmuxCmdInput'),
+      tmuxSendBtn: document.getElementById('tmuxSendBtn'),
+      tmuxNewSessInput: document.getElementById('tmuxNewSessInput'),
+      tmuxNewPaneInput: document.getElementById('tmuxNewPaneInput'),
+      tmuxNewCmdInput: document.getElementById('tmuxNewCmdInput'),
+      tmuxNewBtn: document.getElementById('tmuxNewBtn'),
+      tmuxRefreshBtn: document.getElementById('tmuxRefreshBtn'),
+      tmuxCloseBtn: document.getElementById('tmuxCloseBtn'),
       fsModal: document.getElementById('fsModal'),
       fsGrid: document.getElementById('fsGrid'),
       fsDetailBtn: document.getElementById('fsDetailBtn'),
@@ -659,6 +730,10 @@
       loginSaveProfile: document.getElementById('loginSaveProfile'),
       loginErr: document.getElementById('loginErr'),
       loginSubmitBtn: document.getElementById('loginSubmitBtn'),
+      loginQuickSource: document.getElementById('loginQuickSource'),
+      importSshBtn: document.getElementById('importSshBtn'),
+      loginSerialSelect: document.getElementById('loginSerialSelect'),
+      refreshSerialBtn: document.getElementById('refreshSerialBtn'),
       loginFieldsHost: document.getElementById('loginFieldsHost'),
       loginFieldsSsh: document.getElementById('loginFieldsSsh'),
       loginFieldsSerial: document.getElementById('loginFieldsSerial'),
@@ -906,6 +981,9 @@
       renderEvents(true);
 
       if (data.status === 'active') {
+        if (data.session_type === 'ssh') {
+          refreshTmuxList(id).catch(() => {});
+        }
         const es = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events`);
         es.addEventListener('session_event', (msg) => {
           try {
@@ -955,6 +1033,7 @@
       el.ctrlCBtn.disabled = !isActive;
       el.readNowBtn.disabled = !isActive;
       el.fsBtn.disabled = !(isActive && el.currentTitle.textContent.includes('(SSH)'));
+      el.tmuxBtn.disabled = !(isActive && el.currentTitle.textContent.includes('(SSH)'));
       el.closeSessBtn.disabled = !isActive;
       el.exportLogBtn.disabled = !(state.selectedId || state.selectedArchiveId);
     }
@@ -1344,10 +1423,155 @@
       if (t === 'telnet' && (!el.loginPort.value || el.loginPort.value === '22' || el.loginPort.value === '19021')) el.loginPort.value = '23';
       if (t === 'tcp' && (!el.loginPort.value || el.loginPort.value === '22' || el.loginPort.value === '23')) el.loginPort.value = '19021';
     }
-    el.loginType.addEventListener('change', syncLoginFields);
+    let quickSourcesCache = [];
+    async function loadQuickSources() {
+      const sel = el.loginQuickSource;
+      sel.innerHTML = '<option value="">-- 手动填写或选择已保存配置 / .ssh 主机 --</option>';
+      quickSourcesCache = [];
+      try {
+        const [pRes, sRes] = await Promise.all([
+          fetch('/api/profiles'),
+          fetch('/api/ssh-config'),
+        ]);
+        const pData = pRes.ok ? await pRes.json() : { profiles: [] };
+        const sData = sRes.ok ? await sRes.json() : { hosts: [] };
+        const profiles = pData.profiles || [];
+        const sshHosts = sData.hosts || [];
+        if (profiles.length) {
+          const og = document.createElement('optgroup');
+          og.label = '已保存设备预设 (profiles.json)';
+          for (const p of profiles) {
+            const idx = quickSourcesCache.length;
+            quickSourcesCache.push({ kind: 'profile', item: p });
+            const opt = document.createElement('option');
+            opt.value = String(idx);
+            const target = p.host ? `${p.user ? p.user + '@' : ''}${p.host}:${p.port || 22}` : (p.path || p.command || '');
+            opt.textContent = `[${p.session_type}] ${p.name}${target ? ' (' + target + ')' : ''}`;
+            og.appendChild(opt);
+          }
+          sel.appendChild(og);
+        }
+        if (sshHosts.length) {
+          const og = document.createElement('optgroup');
+          og.label = `本机 SSH 配置 (${sData.path || '~/.ssh/config'})`;
+          for (const h of sshHosts) {
+            const idx = quickSourcesCache.length;
+            quickSourcesCache.push({ kind: 'ssh', item: h });
+            const opt = document.createElement('option');
+            opt.value = String(idx);
+            opt.textContent = `[ssh] ${h.name} (${h.user ? h.user + '@' : ''}${h.host}:${h.port || 22})`;
+            og.appendChild(opt);
+          }
+          sel.appendChild(og);
+        }
+      } catch (e) {
+        console.warn('loadQuickSources failed', e);
+      }
+    }
+
+    el.loginQuickSource.addEventListener('change', () => {
+      const v = el.loginQuickSource.value;
+      if (!v) return;
+      const entry = quickSourcesCache[Number(v)];
+      if (!entry) return;
+      if (entry.kind === 'ssh') {
+        const h = entry.item;
+        el.loginType.value = 'ssh';
+        syncLoginFields();
+        el.loginHost.value = h.host || '';
+        el.loginPort.value = String(h.port || 22);
+        el.loginUser.value = h.user || '';
+        el.loginKeyPath.value = h.private_key_path || '';
+        el.loginSaveProfile.value = h.name || '';
+      } else if (entry.kind === 'profile') {
+        const p = entry.item;
+        el.loginType.value = p.session_type || 'ssh';
+        syncLoginFields();
+        el.loginHost.value = p.host || '';
+        el.loginPort.value = String(p.port || (p.session_type === 'telnet' ? 23 : 22));
+        el.loginUser.value = p.user || '';
+        el.loginKeyPath.value = p.private_key_path || '';
+        el.loginSerialPath.value = p.path || '';
+        el.loginBaud.value = String(p.baud || 115200);
+        el.loginCmd.value = p.command || '';
+        el.loginArgs.value = Array.isArray(p.args) ? p.args.join(' ') : '';
+        el.loginSourceLabel.value = p.source_label || '';
+        el.loginSaveProfile.value = p.name || '';
+      }
+    });
+
+    el.importSshBtn.addEventListener('click', async () => {
+      el.loginErr.textContent = '';
+      el.importSshBtn.disabled = true;
+      try {
+        const res = await fetch('/api/profiles/import-ssh', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) {
+          el.loginErr.textContent = data.error || '导入失败';
+        } else {
+          await loadQuickSources();
+          await fetchSessions();
+          el.loginErr.style.color = 'var(--ok, #4ade80)';
+          el.loginErr.textContent = data.imported > 0
+            ? `已导入 ${data.imported} 个 SSH 预设，可在左侧一键登录 (${(data.names || []).join(', ')})`
+            : '未在 ~/.ssh/config 中发现可导入的主机配置';
+        }
+      } catch (e) {
+        el.loginErr.textContent = '导入出错: ' + e.message;
+      } finally {
+        el.importSshBtn.disabled = false;
+      }
+    });
+
+    async function loadSerialPorts() {
+      const sel = el.loginSerialSelect;
+      sel.innerHTML = '<option value="">-- 正在扫描串口... --</option>';
+      try {
+        const res = await fetch('/api/serial-ports');
+        const data = res.ok ? await res.json() : { ports: [] };
+        const ports = data.ports || [];
+        sel.innerHTML = '';
+        if (!ports.length) {
+          sel.innerHTML = '<option value="">-- 未检测到串口，可手动输入 --</option>';
+          return;
+        }
+        for (const p of ports) {
+          const opt = document.createElement('option');
+          opt.value = p.port;
+          opt.textContent = p.label || p.port;
+          sel.appendChild(opt);
+        }
+        if (!el.loginSerialPath.value.trim()) {
+          el.loginSerialPath.value = ports[0].port;
+        } else {
+          sel.value = el.loginSerialPath.value.trim();
+        }
+      } catch (e) {
+        sel.innerHTML = '<option value="">-- 串口扫描失败 --</option>';
+      }
+    }
+
+    el.loginSerialSelect.addEventListener('change', () => {
+      if (el.loginSerialSelect.value) {
+        el.loginSerialPath.value = el.loginSerialSelect.value;
+      }
+    });
+    el.refreshSerialBtn.addEventListener('click', loadSerialPorts);
+
+    el.loginType.addEventListener('change', () => {
+      syncLoginFields();
+      if (el.loginType.value === 'serial') {
+        loadSerialPorts();
+      }
+    });
     el.newSessBtn.addEventListener('click', () => {
+      el.loginErr.style.color = 'var(--err)';
       el.loginErr.textContent = '';
       syncLoginFields();
+      loadQuickSources();
+      if (el.loginType.value === 'serial') {
+        loadSerialPorts();
+      }
       el.loginModal.style.display = 'flex';
     });
     el.loginCloseBtn.addEventListener('click', () => { el.loginModal.style.display = 'none'; });
@@ -1389,6 +1613,143 @@
         el.loginErr.textContent = '网络错误: ' + e.message;
       } finally {
         el.loginSubmitBtn.disabled = false;
+      }
+    });
+
+    let activeTmuxTarget = null;
+
+    async function refreshTmuxList(sessId) {
+      const id = sessId || state.selectedId;
+      if (!id) return;
+      const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/tmux`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const sessions = data.sessions || [];
+      const windows = data.windows || [];
+      el.tmuxCount.textContent = String(sessions.length);
+      if (sessions.length === 0) {
+        el.tmuxList.innerHTML = '<div style="color:var(--text-muted);font-size:12px;">远端暂无运行中的 tmux 会话 (可在上方新建)</div>';
+        return;
+      }
+      el.tmuxList.innerHTML = sessions.map(s => {
+        const wins = windows.filter(w => w.session === s.name);
+        const badge = s.owned ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(56,139,253,0.2);color:#58a6ff;">本会话创建</span>' : '';
+        const winHtml = wins.map(w => {
+          const isSel = activeTmuxTarget === w.target;
+          return `<div class="tmux-win-item" data-target="${escapeHtml(w.target)}" style="cursor:pointer;padding:6px 8px;margin-top:4px;border-radius:5px;border:1px solid ${isSel ? 'var(--accent)' : 'var(--border)'};background:${isSel ? 'rgba(56,139,253,0.12)' : 'var(--bg)'};display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:12px;">
+            <span>${escapeHtml(w.target)} (${escapeHtml(w.name)})</span>
+            <span style="color:var(--text-muted);font-size:11px;">${escapeHtml(w.command)}</span>
+          </div>`;
+        }).join('');
+        return `<div style="border:1px solid var(--border);border-radius:6px;padding:8px;background:rgba(255,255,255,0.02);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <strong style="font-family:var(--mono);font-size:12px;">${escapeHtml(s.name)} (${s.windows}w) ${badge}</strong>
+            <button class="danger tmux-kill-sess-btn" data-sess="${escapeHtml(s.name)}" style="font-size:11px;padding:2px 6px;">Kill 会话</button>
+          </div>
+          ${winHtml}
+        </div>`;
+      }).join('');
+
+      el.tmuxList.querySelectorAll('.tmux-win-item').forEach(node => {
+        node.addEventListener('click', () => selectTmuxWindow(node.dataset.target));
+      });
+      el.tmuxList.querySelectorAll('.tmux-kill-sess-btn').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const sname = btn.dataset.sess;
+          if (!confirm(`确定结束远端 tmux 会话 "${sname}"？`)) return;
+          await fetch(`/api/sessions/${encodeURIComponent(id)}/tmux/kill`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ target: sname, kind: 'session' }),
+          });
+          if (activeTmuxTarget && activeTmuxTarget.startsWith(sname + ':')) {
+            activeTmuxTarget = null;
+            el.tmuxTargetTitle.textContent = '未选择 TMUX 窗口';
+            el.tmuxOutput.textContent = '';
+            el.tmuxCapBtn.disabled = true;
+            el.tmuxKillWinBtn.disabled = true;
+            el.tmuxCmdInput.disabled = true;
+            el.tmuxSendBtn.disabled = true;
+          }
+          await refreshTmuxList(id);
+        });
+      });
+    }
+
+    async function selectTmuxWindow(target) {
+      activeTmuxTarget = target;
+      el.tmuxTargetTitle.textContent = `已连接窗口: ${target}`;
+      el.tmuxCapBtn.disabled = false;
+      el.tmuxKillWinBtn.disabled = false;
+      el.tmuxCmdInput.disabled = false;
+      el.tmuxSendBtn.disabled = false;
+      await captureTmuxWindow();
+      await refreshTmuxList();
+    }
+
+    async function captureTmuxWindow() {
+      if (!state.selectedId || !activeTmuxTarget) return;
+      const res = await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/tmux/capture?target=${encodeURIComponent(activeTmuxTarget)}&lines=150`);
+      if (!res.ok) return;
+      const data = await res.json();
+      el.tmuxOutput.textContent = data.output || '(空)';
+      el.tmuxOutput.scrollTop = el.tmuxOutput.scrollHeight;
+    }
+
+    el.tmuxBtn.addEventListener('click', async () => {
+      if (!state.selectedId) return;
+      el.tmuxModal.style.display = 'flex';
+      await refreshTmuxList(state.selectedId);
+    });
+    el.tmuxCloseBtn.addEventListener('click', () => { el.tmuxModal.style.display = 'none'; });
+    el.tmuxRefreshBtn.addEventListener('click', () => refreshTmuxList());
+    el.tmuxCapBtn.addEventListener('click', () => captureTmuxWindow());
+    el.tmuxKillWinBtn.addEventListener('click', async () => {
+      if (!state.selectedId || !activeTmuxTarget) return;
+      await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/tmux/kill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: activeTmuxTarget, kind: 'window' }),
+      });
+      activeTmuxTarget = null;
+      el.tmuxTargetTitle.textContent = '未选择 TMUX 窗口';
+      el.tmuxOutput.textContent = '';
+      el.tmuxCapBtn.disabled = true;
+      el.tmuxKillWinBtn.disabled = true;
+      el.tmuxCmdInput.disabled = true;
+      el.tmuxSendBtn.disabled = true;
+      await refreshTmuxList();
+    });
+    async function sendTmuxCmd() {
+      if (!state.selectedId || !activeTmuxTarget) return;
+      const cmd = el.tmuxCmdInput.value;
+      if (!cmd.trim()) return;
+      el.tmuxCmdInput.value = '';
+      await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/tmux/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: activeTmuxTarget, command: cmd }),
+      });
+      setTimeout(captureTmuxWindow, 450);
+    }
+    el.tmuxSendBtn.addEventListener('click', sendTmuxCmd);
+    el.tmuxCmdInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendTmuxCmd(); });
+    el.tmuxNewBtn.addEventListener('click', async () => {
+      if (!state.selectedId) return;
+      const paneName = el.tmuxNewPaneInput.value.trim() || ('win' + Math.floor(Math.random() * 90 + 10));
+      const sessName = el.tmuxNewSessInput.value.trim() || 'mcp';
+      const initCmd = el.tmuxNewCmdInput.value.trim() || null;
+      const res = await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/tmux/new`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tmux_session: sessName, pane_name: paneName, command: initCmd }),
+      });
+      if (res.ok) {
+        el.tmuxNewPaneInput.value = '';
+        el.tmuxNewCmdInput.value = '';
+        await refreshTmuxList();
+        await selectTmuxWindow(`${sessName}:${paneName}`);
       }
     });
 
