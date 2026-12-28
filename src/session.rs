@@ -151,6 +151,7 @@ pub struct VirtualTmuxSession {
     tmux_target: String,
     display_target: String,
     last_lines: Vec<String>,
+    initialized: bool,
     in_alt_screen: bool,
     closed: bool,
 }
@@ -166,6 +167,7 @@ impl VirtualTmuxSession {
             tmux_target,
             display_target,
             last_lines: Vec::new(),
+            initialized: false,
             in_alt_screen: false,
             closed: false,
         }
@@ -403,7 +405,19 @@ impl ConsoleSession for VirtualTmuxSession {
         }
 
         if lines.is_empty() || lines == self.last_lines {
+            self.initialized = true;
             return Ok(prefix_notice.map(|s| s.into_bytes()).unwrap_or_default());
+        }
+
+        if !self.initialized {
+            self.initialized = true;
+            let tail_start = lines.len().saturating_sub(12);
+            let tail = lines[tail_start..].to_vec();
+            self.last_lines = lines;
+            let mut out = prefix_notice.unwrap_or_default();
+            out.push_str(&tail.join("\n"));
+            out.push('\n');
+            return Ok(out.into_bytes());
         }
 
         // Compute newly added suffix lines compared to last_lines
