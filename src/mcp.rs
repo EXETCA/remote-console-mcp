@@ -128,6 +128,34 @@ pub struct SessionReadArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SessionWaitArgs {
+    #[schemars(description = "Target session_id")]
+    pub session_id: String,
+    #[schemars(description = "Literal keywords to wait for (any match triggers). Example: [\"all succeeded\", \"ERROR:\", \"Summary:\"]")]
+    pub keywords: Option<Vec<String>>,
+    #[schemars(description = "Regex pattern to wait for (alternative or addition to keywords)")]
+    pub regex: Option<String>,
+    #[schemars(description = "Case-sensitive matching (default: false)")]
+    pub case_sensitive: Option<bool>,
+    #[schemars(description = "Built-in keyword preset: bitbake, shell_prompt, u_boot, reboot, login, linux_boot, build_fail_fast, idle_quiet")]
+    pub preset: Option<String>,
+    #[schemars(description = "Quiescence trigger: return once new output stops for this many milliseconds")]
+    pub quiet_ms: Option<u64>,
+    #[schemars(description = "Maximum milliseconds to block in this call (default: 30000, server max: MCP_WAIT_MAX_MS=120000)")]
+    pub timeout_ms: Option<u64>,
+    #[schemars(description = "Event ID cursor to resume from; defaults to current latest event ID")]
+    pub since_event_id: Option<u64>,
+    #[schemars(description = "Number of trailing context events to include (default: 4)")]
+    pub context_after: Option<usize>,
+    #[schemars(description = "Maximum characters to return (default: 16000)")]
+    pub max_chars: Option<usize>,
+    #[schemars(description = "If true, format non-UTF-8 output as hex")]
+    pub read_as_hex: Option<bool>,
+    #[schemars(description = "Optional agent identifier")]
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SessionCloseArgs {
     #[schemars(description = "Target session_id to close")]
     pub session_id: String,
@@ -458,7 +486,7 @@ impl ConsoleMcpServer {
 }
 
 pub(crate) async fn connect_from_profile(
-    sessions: &SessionManager,
+    sessions: &Arc<SessionManager>,
     profile: &DeviceProfile,
     session_name: Option<String>,
 ) -> Result<serde_json::Value, String> {
@@ -627,6 +655,115 @@ fn disconnected_json(session_id: &str, reason: &str, output: &str) -> serde_json
         "output": marker,
         "message": format!("Session already disconnected: {}", reason)
     })
+}
+
+async fn collect_pump_output_for_exec(
+    sessions: &Arc<SessionManager>,
+    session_id: &str,
+    after_id: u64,
+    wait_ms: u64,
+    wait_re: Option<&regex::Regex>,
+    read_as_hex: bool,
+) -> (String, Option<String>) {
+    let mut rx = match sessions.subscribe(session_id).await {
+        Ok(rx) => rx,
+        Err(e) => return (String::new(), Some(e)),
+    };
+
+    let mut acc = String::new();
+    let mut last_id = after_id;
+    let mut disc_reason: Option<String> = None;
+
+    if let Ok((initial, max_id, disc)) = sessions.collect_out_events_since(session_id, after_id).await
+    {
+        if max_id > last_id {
+            last_id = max_id;
+        }
+        for ev in initial {
+            if read_as_hex {
+                if let Some(ref hx) = ev.raw_hex {
+                    acc.push_str(hx);
+                    acc.push('\n');
+                    continue;
+                }
+            }
+            acc.push_str(&ev.content);
+        }
+        disc_reason = disc;
+    }
+
+    let already_matched = wait_re.is_some_and(|re| re.is_match(&acc));
+    if !already_matched && disc_reason.is_none() && wait_ms > 0 {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::select! {
+                recv_res = rx.recv() => {
+                    match recv_res {
+                        Ok(ev) => {
+                            if ev.id <= last_id {
+                                continue;
+                            }
+                            last_id = ev.id;
+                            if ev.direction == "out" {
+                                if read_as_hex {
+                                    if let Some(ref hx) = ev.raw_hex {
+                                        acc.push_str(hx);
+                                        acc.push('\n');
+                                    } else {
+                                        acc.push_str(&ev.content);
+                                    }
+                                } else {
+                                    acc.push_str(&ev.content);
+                                }
+                                if wait_re.is_some_and(|re| re.is_match(&acc)) {
+                                    break;
+                                }
+                            } else if ev.kind == "disconnect" || ev.kind == "close" {
+                                disc_reason = Some(ev.content);
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok((missed, max_id, disc)) = sessions.collect_out_events_since(session_id, last_id).await {
+                                if max_id > last_id {
+                                    last_id = max_id;
+                                }
+                                for ev in missed {
+                                    if read_as_hex {
+                                        if let Some(ref hx) = ev.raw_hex {
+                                            acc.push_str(hx);
+                                            acc.push('\n');
+                                            continue;
+                                        }
+                                    }
+                                    acc.push_str(&ev.content);
+                                }
+                                if disc.is_some() {
+                                    disc_reason = disc;
+                                    break;
+                                }
+                                if wait_re.is_some_and(|re| re.is_match(&acc)) {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            disc_reason = Some("Session closed".to_string());
+                            break;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+    }
+
+    sessions.advance_read_cursor(session_id, last_id).await;
+    (acc, disc_reason)
 }
 
 pub(crate) fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
@@ -934,6 +1071,13 @@ impl ConsoleMcpServer {
             )
             .await;
 
+        let pump_active = self.sessions.is_pump_active(&args.session_id).await;
+        let cursor_before = if pump_active {
+            self.sessions.current_event_cursor(&args.session_id).await
+        } else {
+            0
+        };
+
         let mut guard = sess_arc.lock().await;
         if let Err(e) = guard.send(&payload).await {
             drop(guard);
@@ -942,6 +1086,42 @@ impl ConsoleMcpServer {
                 .record_event(&args.session_id, "ai", "info", "error", &e, 0)
                 .await;
             return err_text(e);
+        }
+
+        if pump_active {
+            drop(guard);
+            let (raw_text, disc_reason) = collect_pump_output_for_exec(
+                &self.sessions,
+                &args.session_id,
+                cursor_before,
+                wait_ms,
+                wait_re.as_ref(),
+                args.read_as_hex.unwrap_or(false),
+            )
+            .await;
+            self.sessions.set_busy(&args.session_id, None, None).await;
+            let cleaned = if args.read_as_hex.unwrap_or(false) {
+                raw_text
+            } else {
+                strip_echoed_command(&raw_text, &args.command).to_string()
+            };
+            let mut output = format_for_ai(&cleaned, args.max_chars);
+            return if let Some(reason) = disc_reason {
+                output = append_disconnect_marker(&output, &reason);
+                ok_json(json!({
+                    "session_id": args.session_id,
+                    "status": "disconnected",
+                    "disconnected": true,
+                    "reason": reason,
+                    "output": output
+                }))
+            } else {
+                ok_json(json!({
+                    "session_id": args.session_id,
+                    "status": "ok",
+                    "output": output
+                }))
+            };
         }
 
         let read_res: Result<Vec<u8>, String> = if let Some(re) = wait_re {
@@ -1122,6 +1302,47 @@ impl ConsoleMcpServer {
         };
 
         let timeout_ms = args.timeout_ms.unwrap_or(500);
+        if self.sessions.is_pump_active(&args.session_id).await {
+            let cursor = self.sessions.last_read_cursor(&args.session_id).await;
+            let (raw_text, disc_reason) = collect_pump_output_for_exec(
+                &self.sessions,
+                &args.session_id,
+                cursor,
+                timeout_ms,
+                None,
+                args.read_as_hex.unwrap_or(false),
+            )
+            .await;
+            let cleaned = if args.read_as_hex.unwrap_or(false) {
+                raw_text
+            } else {
+                self.sessions
+                    .strip_echo_for_session(&args.session_id, &raw_text)
+                    .await
+            };
+            let mut output = format_for_ai(&cleaned, args.max_chars);
+            return if let Some(reason) = disc_reason {
+                if output.trim().is_empty() {
+                    ok_json(disconnected_json(&args.session_id, &reason, ""))
+                } else {
+                    output = append_disconnect_marker(&output, &reason);
+                    ok_json(json!({
+                        "session_id": args.session_id,
+                        "status": "disconnected",
+                        "disconnected": true,
+                        "reason": reason,
+                        "output": output
+                    }))
+                }
+            } else {
+                ok_json(json!({
+                    "session_id": args.session_id,
+                    "status": "ok",
+                    "output": output
+                }))
+            };
+        }
+
         let mut guard = sess_arc.lock().await;
         let read_res = guard.read(timeout_ms).await;
         let disconnect = guard.disconnect_reason().await;
@@ -2305,6 +2526,34 @@ impl ConsoleMcpServer {
     }
 
     #[tool(
+        name = "session_wait",
+        description = "Wait for long-running command output using keywords, regex, built-in presets (bitbake/shell_prompt/u_boot/reboot/login/linux_boot/build_fail_fast/idle_quiet), or output quiescence (quiet_ms) without polling session_read. Returns status=matched|timeout|closed with next_cursor for continuation."
+    )]
+    pub async fn session_wait(
+        &self,
+        Parameters(args): Parameters<SessionWaitArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let _ = &args.agent_id;
+        let req = crate::session::WaitRequest {
+            session_id: args.session_id,
+            keywords: args.keywords.unwrap_or_default(),
+            regex: args.regex,
+            case_sensitive: args.case_sensitive.unwrap_or(false),
+            preset: args.preset,
+            quiet_ms: args.quiet_ms,
+            timeout_ms: args.timeout_ms.unwrap_or(30_000),
+            since_event_id: args.since_event_id,
+            context_after: args.context_after.unwrap_or(4),
+            max_chars: args.max_chars,
+            read_as_hex: args.read_as_hex.unwrap_or(false),
+        };
+        match self.sessions.wait_for_session(req).await {
+            Ok(outcome) => ok_json(json!(outcome)),
+            Err(e) => err_text(e),
+        }
+    }
+
+    #[tool(
         name = "list_serial_ports",
         description = "List available serial console ports on the host."
     )]
@@ -2320,7 +2569,7 @@ impl ServerHandler for ConsoleMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "Persistent Streamable HTTP MCP server for SSH, Telnet, Serial, Raw TCP (J-Link RTT/OpenOCD/QEMU), Local Process (adb/gdb/probe-rs), and Read-Only Ingest sessions. \
              Multi-agent: pass agent_id, use session_acquire/session_release to avoid races, session_history to see another agent's progress, and tmux_new_pane/tmux_send/tmux_capture for isolated panes. \
-             Embedded: use serial_autoboot_interrupt (e.g. key='03', is_hex=true for Ctrl+C) to catch U-Boot '=>', serial_control for DTR/RTS/Break/baud/reset, wait_for_regex for fast prompt return, and read_as_hex for binary frames. \
+             Embedded: use serial_autoboot_interrupt (e.g. key='03', is_hex=true for Ctrl+C) to catch U-Boot '=>', serial_control for DTR/RTS/Break/baud/reset, wait_for_regex for fast prompt return, session_wait (with keywords/regex/preset/quiet_ms/since_event_id) for long-running tasks without polling session_read, and read_as_hex for binary frames. \
              Archives: histories auto-compress at 200 MiB (20 MiB chunks) and on shutdown; use archive_list, archive_search, archive_read, archive_flush to review history in memory.",
         )
     }

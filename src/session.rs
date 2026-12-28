@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
@@ -26,6 +26,40 @@ const MAX_CLOSED_SESSIONS: usize = 50;
 const MAX_CLOSED_EVENTS: usize = 500;
 const MAX_CLOSED_BYTES: usize = 1024 * 1024; // 1 MiB per archived session
 const BROADCAST_CAPACITY: usize = 256;
+const TAIL_WINDOW_BYTES: usize = 8192;
+const MAX_WAITERS_PER_SESSION: usize = 16;
+const MAX_GLOBAL_WAITERS: usize = 256;
+const DEFAULT_WAIT_MAX_MS: u64 = 120_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputPumpMode {
+    Off,
+    Auto,
+    On,
+}
+
+impl OutputPumpMode {
+    pub fn from_env() -> Self {
+        match std::env::var("MCP_OUTPUT_PUMP")
+            .unwrap_or_else(|_| "auto".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "off" | "0" | "false" => Self::Off,
+            "on" | "1" | "true" => Self::On,
+            _ => Self::Auto,
+        }
+    }
+}
+
+pub fn wait_max_ms_from_env() -> u64 {
+    std::env::var("MCP_WAIT_MAX_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WAIT_MAX_MS)
+        .clamp(1_000, 600_000)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteFsEntry {
@@ -167,6 +201,8 @@ pub struct WatcherRule {
     #[serde(default)]
     pub session_id: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(skip)]
+    pub compiled_regex: Option<regex::Regex>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -194,6 +230,12 @@ pub struct SessionEntry {
     pub ingest_sink: Option<(Arc<StdMutex<VecDeque<u8>>>, Arc<Notify>)>,
     /// Ensures a peer-disconnect event is logged only once per session.
     pub disconnect_logged: AtomicBool,
+    pub pump_active: AtomicBool,
+    pub pump_shutdown: Arc<Notify>,
+    pub pump_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub last_read_event_id: AtomicU64,
+    pub out_tail: Mutex<String>,
+    pub active_waiters: AtomicUsize,
 }
 
 pub struct HistoryBuffer {
@@ -275,6 +317,8 @@ pub struct SessionManager {
     watchers: RwLock<Vec<WatcherRule>>,
     alerts: RwLock<VecDeque<WatcherAlert>>,
     next_alert_id: AtomicU64,
+    output_pump_mode: OutputPumpMode,
+    global_waiters: AtomicUsize,
 }
 
 impl SessionManager {
@@ -291,6 +335,8 @@ impl SessionManager {
             watchers: RwLock::new(Vec::new()),
             alerts: RwLock::new(VecDeque::new()),
             next_alert_id: AtomicU64::new(1),
+            output_pump_mode: OutputPumpMode::from_env(),
+            global_waiters: AtomicUsize::new(0),
         })
     }
 
@@ -307,7 +353,7 @@ impl SessionManager {
         Ok(id)
     }
 
-    pub async fn insert(&self, id: SessionId, session: Box<dyn ConsoleSession>) {
+    pub async fn insert(self: &Arc<Self>, id: SessionId, session: Box<dyn ConsoleSession>) {
         let session_type = session.session_type();
         let target = session.target().to_string();
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
@@ -324,8 +370,17 @@ impl SessionManager {
             busy_state: Mutex::new(None),
             ingest_sink: None,
             disconnect_logged: AtomicBool::new(false),
+            pump_active: AtomicBool::new(false),
+            pump_shutdown: Arc::new(Notify::new()),
+            pump_handle: Mutex::new(None),
+            last_read_event_id: AtomicU64::new(0),
+            out_tail: Mutex::new(String::new()),
+            active_waiters: AtomicUsize::new(0),
         });
-        self.sessions.write().await.insert(id, entry);
+        self.sessions.write().await.insert(id.clone(), entry);
+        if self.output_pump_mode == OutputPumpMode::On {
+            self.ensure_output_pump(&id).await;
+        }
     }
 
     pub async fn create_ingest_session(&self, id: SessionId, source_label: String) {
@@ -344,6 +399,12 @@ impl SessionManager {
             busy_state: Mutex::new(None),
             ingest_sink: Some((rx_buf, rx_notify)),
             disconnect_logged: AtomicBool::new(false),
+            pump_active: AtomicBool::new(false),
+            pump_shutdown: Arc::new(Notify::new()),
+            pump_handle: Mutex::new(None),
+            last_read_event_id: AtomicU64::new(0),
+            out_tail: Mutex::new(String::new()),
+            active_waiters: AtomicUsize::new(0),
         });
         self.sessions.write().await.insert(id.clone(), entry);
         self.record_event(
@@ -744,12 +805,244 @@ impl SessionManager {
         strip_echoed_command(output, &cmd).to_string()
     }
 
-    pub async fn subscribe(&self, session_id: &str) -> Result<broadcast::Receiver<SessionEvent>, String> {
+    pub async fn subscribe(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<broadcast::Receiver<SessionEvent>, String> {
+        let rx = {
+            let guard = self.sessions.read().await;
+            guard
+                .get(session_id)
+                .map(|e| e.tx.subscribe())
+                .ok_or_else(|| format!("Unknown or closed session_id: '{}'", session_id))?
+        };
+        if self.output_pump_mode != OutputPumpMode::Off {
+            self.ensure_output_pump(session_id).await;
+        }
+        Ok(rx)
+    }
+
+    pub async fn is_pump_active(&self, session_id: &str) -> bool {
         let guard = self.sessions.read().await;
         guard
             .get(session_id)
-            .map(|e| e.tx.subscribe())
-            .ok_or_else(|| format!("Unknown or closed session_id: '{}'", session_id))
+            .map(|e| e.pump_active.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
+    pub async fn current_event_cursor(&self, session_id: &str) -> u64 {
+        let guard = self.sessions.read().await;
+        guard
+            .get(session_id)
+            .map(|e| e.next_event_id.load(Ordering::Relaxed).saturating_sub(1))
+            .unwrap_or(0)
+    }
+
+    pub async fn advance_read_cursor(&self, session_id: &str, event_id: u64) {
+        let guard = self.sessions.read().await;
+        if let Some(entry) = guard.get(session_id) {
+            entry.last_read_event_id.fetch_max(event_id, Ordering::Relaxed);
+        }
+    }
+
+    pub async fn last_read_cursor(&self, session_id: &str) -> u64 {
+        let guard = self.sessions.read().await;
+        guard
+            .get(session_id)
+            .map(|e| e.last_read_event_id.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub async fn collect_out_events_since(
+        &self,
+        session_id: &str,
+        after_id: u64,
+    ) -> Result<(Vec<SessionEvent>, u64, Option<String>), String> {
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(session_id).cloned()
+        };
+        if let Some(entry) = entry {
+            let hist = entry.history.lock().await;
+            let mut max_id = after_id;
+            let mut out = Vec::new();
+            let mut disconnect_reason = None;
+            for ev in hist.events.iter() {
+                if ev.id > after_id {
+                    if ev.id > max_id {
+                        max_id = ev.id;
+                    }
+                    if ev.direction == "out" {
+                        out.push(ev.clone());
+                    } else if ev.kind == "disconnect" || ev.kind == "close" {
+                        disconnect_reason = Some(ev.content.clone());
+                    }
+                }
+            }
+            return Ok((out, max_id, disconnect_reason));
+        }
+
+        let closed = self.closed_sessions.read().await;
+        if let Some(archived) = closed.iter().rev().find(|s| s.session_id == session_id) {
+            let mut max_id = after_id;
+            let mut out = Vec::new();
+            for ev in archived.events.iter() {
+                if ev.id > after_id {
+                    if ev.id > max_id {
+                        max_id = ev.id;
+                    }
+                    if ev.direction == "out" {
+                        out.push(ev.clone());
+                    }
+                }
+            }
+            return Ok((out, max_id, Some("Session closed".to_string())));
+        }
+
+        Err(format!("Unknown session_id: '{}'", session_id))
+    }
+
+    pub async fn ensure_output_pump(self: &Arc<Self>, session_id: &str) {
+        if self.output_pump_mode == OutputPumpMode::Off {
+            return;
+        }
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(session_id).cloned()
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        // Ingest sessions already push events directly via push_ingest_data.
+        if entry.ingest_sink.is_some() {
+            return;
+        }
+        if entry
+            .pump_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let mgr = Arc::clone(self);
+        let sid = session_id.to_string();
+        let entry_clone = Arc::clone(&entry);
+        let handle = tokio::spawn(async move {
+            mgr.output_pump_loop(sid, entry_clone).await;
+        });
+        *entry.pump_handle.lock().await = Some(handle);
+    }
+
+    async fn output_pump_loop(self: Arc<Self>, session_id: String, entry: Arc<SessionEntry>) {
+        let mut coalesced: Vec<u8> = Vec::new();
+        let mut last_flush = tokio::time::Instant::now();
+
+        loop {
+            if !entry.pump_active.load(Ordering::Acquire) {
+                break;
+            }
+
+            let (read_res, disconnect) = {
+                let mut guard = entry.session.lock().await;
+                let res = guard.read(150).await;
+                let disc = if matches!(&res, Ok(b) if b.is_empty()) || res.is_err() {
+                    guard.disconnect_reason().await
+                } else {
+                    None
+                };
+                (res, disc)
+            };
+
+            match read_res {
+                Ok(bytes) if !bytes.is_empty() => {
+                    coalesced.extend_from_slice(&bytes);
+                    let has_nl = coalesced.contains(&b'\n') || coalesced.contains(&b'\r');
+                    let elapsed = last_flush.elapsed().as_millis();
+                    // Flush immediately on newline/small interactive output, or when coalesced buffer
+                    // reaches 4 KiB / 50ms during continuous high-rate output.
+                    if has_nl || coalesced.len() <= 256 || coalesced.len() >= 4096 || elapsed >= 50
+                    {
+                        let chunk = std::mem::take(&mut coalesced);
+                        let text = String::from_utf8_lossy(&chunk).into_owned();
+                        self.record_event_raw(
+                            &session_id,
+                            "system",
+                            "out",
+                            "pump",
+                            text,
+                            chunk.len(),
+                            Some(&chunk),
+                        )
+                        .await;
+                        last_flush = tokio::time::Instant::now();
+                    }
+                }
+                Ok(_) => {
+                    if !coalesced.is_empty() {
+                        let chunk = std::mem::take(&mut coalesced);
+                        let text = String::from_utf8_lossy(&chunk).into_owned();
+                        self.record_event_raw(
+                            &session_id,
+                            "system",
+                            "out",
+                            "pump",
+                            text,
+                            chunk.len(),
+                            Some(&chunk),
+                        )
+                        .await;
+                        last_flush = tokio::time::Instant::now();
+                    }
+                }
+                Err(e) => {
+                    if !coalesced.is_empty() {
+                        let chunk = std::mem::take(&mut coalesced);
+                        let text = String::from_utf8_lossy(&chunk).into_owned();
+                        self.record_event_raw(
+                            &session_id,
+                            "system",
+                            "out",
+                            "pump",
+                            text,
+                            chunk.len(),
+                            Some(&chunk),
+                        )
+                        .await;
+                    }
+                    if disconnect.is_none() {
+                        self.record_event(&session_id, "system", "info", "error", &e, 0)
+                            .await;
+                    }
+                }
+            }
+
+            if let Some(reason) = disconnect {
+                if !coalesced.is_empty() {
+                    let chunk = std::mem::take(&mut coalesced);
+                    let text = String::from_utf8_lossy(&chunk).into_owned();
+                    self.record_event_raw(
+                        &session_id,
+                        "system",
+                        "out",
+                        "pump",
+                        text,
+                        chunk.len(),
+                        Some(&chunk),
+                    )
+                    .await;
+                }
+                self.report_disconnect_once(&session_id, &reason).await;
+                break;
+            }
+
+            tokio::select! {
+                _ = entry.pump_shutdown.notified() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+
+        entry.pump_active.store(false, Ordering::SeqCst);
     }
 
     pub async fn get_history(&self, session_id: &str) -> Result<SessionHistoryResponse, String> {
@@ -813,6 +1106,12 @@ impl SessionManager {
             .await
             .remove(session_id)
             .ok_or_else(|| format!("Unknown session_id: '{}'", session_id))?;
+
+        entry.pump_active.store(false, Ordering::SeqCst);
+        entry.pump_shutdown.notify_waiters();
+        if let Some(handle) = entry.pump_handle.lock().await.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(400), handle).await;
+        }
 
         let close_res = {
             let mut sess = entry.session.lock().await;
@@ -1317,7 +1616,7 @@ impl SessionManager {
     }
 
     pub async fn add_watcher(
-        &self,
+        self: &Arc<Self>,
         pattern: String,
         is_regex: bool,
         auto_flush: bool,
@@ -1326,16 +1625,25 @@ impl SessionManager {
         if pattern.trim().is_empty() {
             return Err("Watcher pattern cannot be empty".to_string());
         }
-        if is_regex {
-            regex::Regex::new(&pattern).map_err(|e| format!("Invalid regex: {}", e))?;
+        let compiled_regex = if is_regex {
+            Some(regex::Regex::new(&pattern).map_err(|e| format!("Invalid regex: {}", e))?)
+        } else {
+            None
+        };
+        let sid = session_id.filter(|s| !s.trim().is_empty());
+        if let Some(ref target_sid) = sid {
+            if self.output_pump_mode != OutputPumpMode::Off {
+                self.ensure_output_pump(target_sid).await;
+            }
         }
         let rule = WatcherRule {
             id: format!("watch-{}", &Uuid::new_v4().to_string()[..8]),
             pattern,
             is_regex,
             auto_flush,
-            session_id: session_id.filter(|s| !s.trim().is_empty()),
+            session_id: sid,
             created_at: Utc::now(),
+            compiled_regex,
         };
         self.watchers.write().await.push(rule.clone());
         Ok(rule)
@@ -1361,11 +1669,23 @@ impl SessionManager {
     }
 
     async fn check_watchers(&self, session_id: &str, event_id: u64, content: &str) {
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(session_id).cloned()
+        };
+        let window = if let Some(entry) = entry {
+            let mut tail = entry.out_tail.lock().await;
+            append_sliding_tail(&mut tail, content, TAIL_WINDOW_BYTES);
+            tail.clone()
+        } else {
+            content.to_string()
+        };
+
         let rules = self.watchers.read().await.clone();
         if rules.is_empty() {
             return;
         }
-        let content_lower = content.to_lowercase();
+        let window_lower = window.to_lowercase();
         let mut should_flush = false;
 
         for rule in rules {
@@ -1377,11 +1697,12 @@ impl SessionManager {
                 continue;
             }
             let matched = if rule.is_regex {
-                regex::Regex::new(&rule.pattern)
-                    .map(|re| re.is_match(content))
+                rule.compiled_regex
+                    .as_ref()
+                    .map(|re| re.is_match(&window))
                     .unwrap_or(false)
             } else {
-                content_lower.contains(&rule.pattern.to_lowercase())
+                window_lower.contains(&rule.pattern.to_lowercase())
             };
             if matched {
                 let snippet: String = content.trim().chars().take(240).collect();
@@ -1408,6 +1729,462 @@ impl SessionManager {
         if should_flush {
             let _ = self.flush_session_archive(session_id).await;
         }
+    }
+
+    pub async fn wait_for_session(
+        self: &Arc<Self>,
+        req: WaitRequest,
+    ) -> Result<WaitOutcome, String> {
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(&req.session_id).cloned()
+        };
+        let Some(entry) = entry else {
+            // Check if already closed
+            let closed = self.closed_sessions.read().await;
+            if closed.iter().any(|s| s.session_id == req.session_id) {
+                return Ok(WaitOutcome {
+                    status: "closed".to_string(),
+                    session_id: req.session_id,
+                    matched_pattern: None,
+                    matched_event_id: None,
+                    elapsed_ms: 0,
+                    new_events: 0,
+                    output: String::new(),
+                    events: Vec::new(),
+                    next_cursor: 0,
+                    still_running: false,
+                    reason: Some("Session is already closed".to_string()),
+                    hint: "会话已关闭，可通过 session_history 查看完整历史".to_string(),
+                });
+            }
+            return Err(format!("Unknown session_id: '{}'", req.session_id));
+        };
+
+        let matcher = WaitMatcher::from_request(&req)?;
+        let wait_max_ms = wait_max_ms_from_env();
+        let timeout_ms = req.timeout_ms.clamp(1_000, wait_max_ms);
+        let quiet_dur = req.quiet_ms.map(|q| std::time::Duration::from_millis(q.max(50)));
+
+        // Enforce per-session and global waiter caps with RAII cleanup on drop/cancel.
+        let _wait_guard = WaitGuard::acquire(&entry.active_waiters, &self.global_waiters)?;
+
+        // Ensure OutputPump is running when mode != Off.
+        if self.output_pump_mode != OutputPumpMode::Off && entry.ingest_sink.is_none() {
+            self.ensure_output_pump(&req.session_id).await;
+        }
+
+        // Subscribe BEFORE reading history so no event is missed between snapshot and subscribe.
+        let mut rx = entry.tx.subscribe();
+        let start_cursor = req
+            .since_event_id
+            .unwrap_or_else(|| entry.next_event_id.load(Ordering::Relaxed).saturating_sub(1));
+
+        let start = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+
+        let mut last_seen_id = start_cursor;
+        let mut collected_out: Vec<SessionEvent> = Vec::new();
+        let mut tail = String::new();
+        let mut saw_new_out = false;
+        let mut quiet_deadline: Option<tokio::time::Instant> = if quiet_dur.is_some()
+            && matcher.is_empty()
+        {
+            quiet_dur.map(|d| tokio::time::Instant::now() + d)
+        } else {
+            None
+        };
+
+        // 1. Check any events already in HistoryBuffer after `start_cursor`.
+        let (initial_out, max_id, initial_disc) =
+            self.collect_out_events_since(&req.session_id, start_cursor).await?;
+        if max_id > last_seen_id {
+            last_seen_id = max_id;
+        }
+        for ev in initial_out {
+            saw_new_out = true;
+            if let Some(d) = quiet_dur {
+                quiet_deadline = Some(tokio::time::Instant::now() + d);
+            }
+            append_sliding_tail(&mut tail, &ev.content, TAIL_WINDOW_BYTES);
+            let hit = matcher.matches(&tail);
+            collected_out.push(ev);
+            if let Some(pat) = hit {
+                let matched_id = collected_out.last().map(|e| e.id);
+                let next_cursor = matched_id.unwrap_or(last_seen_id);
+                entry.last_read_event_id.fetch_max(next_cursor, Ordering::Relaxed);
+                let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                return Ok(WaitOutcome {
+                    status: "matched".to_string(),
+                    session_id: req.session_id,
+                    matched_pattern: Some(pat),
+                    matched_event_id: matched_id,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    new_events: collected_out.len(),
+                    output,
+                    events: ctx,
+                    next_cursor,
+                    still_running: initial_disc.is_none(),
+                    reason: initial_disc,
+                    hint: format!(
+                        "命中关键字；可继续 session_wait(since_event_id={}) 等待后续输出",
+                        next_cursor
+                    ),
+                });
+            }
+        }
+        if let Some(reason) = initial_disc {
+            let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+            let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+            entry.last_read_event_id.fetch_max(last_seen_id, Ordering::Relaxed);
+            return Ok(WaitOutcome {
+                status: "closed".to_string(),
+                session_id: req.session_id,
+                matched_pattern: None,
+                matched_event_id: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                new_events: collected_out.len(),
+                output,
+                events: ctx,
+                next_cursor: last_seen_id,
+                still_running: false,
+                reason: Some(reason),
+                hint: "会话已断开或关闭".to_string(),
+            });
+        }
+
+        let pump_off_fallback =
+            self.output_pump_mode == OutputPumpMode::Off && entry.ingest_sink.is_none();
+
+        // 2. Event loop: wait for broadcast events (or poll short 150ms slices if pump=off).
+        loop {
+            if pump_off_fallback {
+                let slice_ms = tokio::time::Instant::now()
+                    .saturating_duration_since(deadline)
+                    .as_millis();
+                let _ = slice_ms;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let read_ms = remaining.as_millis().min(150) as u64;
+                let (read_res, disc) = {
+                    let mut guard = entry.session.lock().await;
+                    let res = guard.read(read_ms.max(10)).await;
+                    let d = if matches!(&res, Ok(b) if b.is_empty()) || res.is_err() {
+                        guard.disconnect_reason().await
+                    } else {
+                        None
+                    };
+                    (res, d)
+                };
+                if let Ok(bytes) = read_res {
+                    if !bytes.is_empty() {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        self.record_event_raw(
+                            &req.session_id,
+                            "system",
+                            "out",
+                            "wait_poll",
+                            text,
+                            bytes.len(),
+                            Some(&bytes),
+                        )
+                        .await;
+                    }
+                }
+                if let Some(reason) = disc {
+                    self.report_disconnect_once(&req.session_id, &reason).await;
+                }
+            } else {
+                let next_wake = match quiet_deadline {
+                    Some(q) if q < deadline => q,
+                    _ => deadline,
+                };
+                tokio::select! {
+                    recv_res = rx.recv() => {
+                        match recv_res {
+                            Ok(ev) => {
+                                if ev.id <= last_seen_id {
+                                    continue;
+                                }
+                                last_seen_id = ev.id;
+                                if ev.direction == "out" {
+                                    saw_new_out = true;
+                                    if let Some(d) = quiet_dur {
+                                        quiet_deadline = Some(tokio::time::Instant::now() + d);
+                                    }
+                                    append_sliding_tail(&mut tail, &ev.content, TAIL_WINDOW_BYTES);
+                                    let hit = matcher.matches(&tail);
+                                    collected_out.push(ev);
+                                    if let Some(pat) = hit {
+                                        let matched_id = collected_out.last().map(|e| e.id);
+                                        let next_cursor = matched_id.unwrap_or(last_seen_id);
+                                        entry.last_read_event_id.fetch_max(next_cursor, Ordering::Relaxed);
+                                        let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                                        let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                                        return Ok(WaitOutcome {
+                                            status: "matched".to_string(),
+                                            session_id: req.session_id,
+                                            matched_pattern: Some(pat),
+                                            matched_event_id: matched_id,
+                                            elapsed_ms: start.elapsed().as_millis() as u64,
+                                            new_events: collected_out.len(),
+                                            output,
+                                            events: ctx,
+                                            next_cursor,
+                                            still_running: true,
+                                            reason: None,
+                                            hint: format!(
+                                                "命中关键字；可继续 session_wait(since_event_id={}) 等待后续输出",
+                                                next_cursor
+                                            ),
+                                        });
+                                    }
+                                } else if ev.kind == "close" || ev.kind == "disconnect" {
+                                    let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                                    let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                                    entry.last_read_event_id.fetch_max(last_seen_id, Ordering::Relaxed);
+                                    return Ok(WaitOutcome {
+                                        status: "closed".to_string(),
+                                        session_id: req.session_id,
+                                        matched_pattern: None,
+                                        matched_event_id: None,
+                                        elapsed_ms: start.elapsed().as_millis() as u64,
+                                        new_events: collected_out.len(),
+                                        output,
+                                        events: ctx,
+                                        next_cursor: last_seen_id,
+                                        still_running: false,
+                                        reason: Some(ev.content),
+                                        hint: "会话已关闭或断开".to_string(),
+                                    });
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                // Backfill missed events from HistoryBuffer
+                                let (missed, max_id, disc) =
+                                    self.collect_out_events_since(&req.session_id, last_seen_id).await?;
+                                if max_id > last_seen_id {
+                                    last_seen_id = max_id;
+                                }
+                                for ev in missed {
+                                    saw_new_out = true;
+                                    if let Some(d) = quiet_dur {
+                                        quiet_deadline = Some(tokio::time::Instant::now() + d);
+                                    }
+                                    append_sliding_tail(&mut tail, &ev.content, TAIL_WINDOW_BYTES);
+                                    let hit = matcher.matches(&tail);
+                                    collected_out.push(ev);
+                                    if let Some(pat) = hit {
+                                        let matched_id = collected_out.last().map(|e| e.id);
+                                        let next_cursor = matched_id.unwrap_or(last_seen_id);
+                                        entry.last_read_event_id.fetch_max(next_cursor, Ordering::Relaxed);
+                                        let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                                        let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                                        return Ok(WaitOutcome {
+                                            status: "matched".to_string(),
+                                            session_id: req.session_id,
+                                            matched_pattern: Some(pat),
+                                            matched_event_id: matched_id,
+                                            elapsed_ms: start.elapsed().as_millis() as u64,
+                                            new_events: collected_out.len(),
+                                            output,
+                                            events: ctx,
+                                            next_cursor,
+                                            still_running: disc.is_none(),
+                                            reason: disc,
+                                            hint: format!(
+                                                "命中关键字；可继续 session_wait(since_event_id={}) 等待后续输出",
+                                                next_cursor
+                                            ),
+                                        });
+                                    }
+                                }
+                                if let Some(reason) = disc {
+                                    let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                                    let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                                    entry.last_read_event_id.fetch_max(last_seen_id, Ordering::Relaxed);
+                                    return Ok(WaitOutcome {
+                                        status: "closed".to_string(),
+                                        session_id: req.session_id,
+                                        matched_pattern: None,
+                                        matched_event_id: None,
+                                        elapsed_ms: start.elapsed().as_millis() as u64,
+                                        new_events: collected_out.len(),
+                                        output,
+                                        events: ctx,
+                                        next_cursor: last_seen_id,
+                                        still_running: false,
+                                        reason: Some(reason),
+                                        hint: "会话已关闭或断开".to_string(),
+                                    });
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                                let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                                entry.last_read_event_id.fetch_max(last_seen_id, Ordering::Relaxed);
+                                return Ok(WaitOutcome {
+                                    status: "closed".to_string(),
+                                    session_id: req.session_id,
+                                    matched_pattern: None,
+                                    matched_event_id: None,
+                                    elapsed_ms: start.elapsed().as_millis() as u64,
+                                    new_events: collected_out.len(),
+                                    output,
+                                    events: ctx,
+                                    next_cursor: last_seen_id,
+                                    still_running: false,
+                                    reason: Some("Session event channel closed".to_string()),
+                                    hint: "会话已关闭".to_string(),
+                                });
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(next_wake) => {
+                        if let Some(q) = quiet_deadline {
+                            if tokio::time::Instant::now() >= q && (saw_new_out || matcher.is_empty()) {
+                                let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                                let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                                entry.last_read_event_id.fetch_max(last_seen_id, Ordering::Relaxed);
+                                return Ok(WaitOutcome {
+                                    status: "matched".to_string(),
+                                    session_id: req.session_id,
+                                    matched_pattern: Some("quiet_ms".to_string()),
+                                    matched_event_id: collected_out.last().map(|e| e.id),
+                                    elapsed_ms: start.elapsed().as_millis() as u64,
+                                    new_events: collected_out.len(),
+                                    output,
+                                    events: ctx,
+                                    next_cursor: last_seen_id,
+                                    still_running: true,
+                                    reason: None,
+                                    hint: format!(
+                                        "输出已静默 {}ms；可继续 session_wait(since_event_id={}) 或检查结果",
+                                        req.quiet_ms.unwrap_or(0),
+                                        last_seen_id
+                                    ),
+                                });
+                            }
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Pump-off fallback drains newly recorded events from HistoryBuffer
+            let (missed, max_id, disc) =
+                self.collect_out_events_since(&req.session_id, last_seen_id).await?;
+            if max_id > last_seen_id {
+                last_seen_id = max_id;
+            }
+            for ev in missed {
+                saw_new_out = true;
+                if let Some(d) = quiet_dur {
+                    quiet_deadline = Some(tokio::time::Instant::now() + d);
+                }
+                append_sliding_tail(&mut tail, &ev.content, TAIL_WINDOW_BYTES);
+                let hit = matcher.matches(&tail);
+                collected_out.push(ev);
+                if let Some(pat) = hit {
+                    let matched_id = collected_out.last().map(|e| e.id);
+                    let next_cursor = matched_id.unwrap_or(last_seen_id);
+                    entry.last_read_event_id.fetch_max(next_cursor, Ordering::Relaxed);
+                    let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                    let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                    return Ok(WaitOutcome {
+                        status: "matched".to_string(),
+                        session_id: req.session_id,
+                        matched_pattern: Some(pat),
+                        matched_event_id: matched_id,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        new_events: collected_out.len(),
+                        output,
+                        events: ctx,
+                        next_cursor,
+                        still_running: disc.is_none(),
+                        reason: disc,
+                        hint: format!(
+                            "命中关键字；可继续 session_wait(since_event_id={}) 等待后续输出",
+                            next_cursor
+                        ),
+                    });
+                }
+            }
+            if let Some(reason) = disc {
+                let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                entry.last_read_event_id.fetch_max(last_seen_id, Ordering::Relaxed);
+                return Ok(WaitOutcome {
+                    status: "closed".to_string(),
+                    session_id: req.session_id,
+                    matched_pattern: None,
+                    matched_event_id: None,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    new_events: collected_out.len(),
+                    output,
+                    events: ctx,
+                    next_cursor: last_seen_id,
+                    still_running: false,
+                    reason: Some(reason),
+                    hint: "会话已关闭或断开".to_string(),
+                });
+            }
+            if let Some(q) = quiet_deadline {
+                if tokio::time::Instant::now() >= q && (saw_new_out || matcher.is_empty()) {
+                    let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+                    let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+                    entry.last_read_event_id.fetch_max(last_seen_id, Ordering::Relaxed);
+                    return Ok(WaitOutcome {
+                        status: "matched".to_string(),
+                        session_id: req.session_id,
+                        matched_pattern: Some("quiet_ms".to_string()),
+                        matched_event_id: collected_out.last().map(|e| e.id),
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        new_events: collected_out.len(),
+                        output,
+                        events: ctx,
+                        next_cursor: last_seen_id,
+                        still_running: true,
+                        reason: None,
+                        hint: format!(
+                            "输出已静默 {}ms；可继续 session_wait(since_event_id={}) 或检查结果",
+                            req.quiet_ms.unwrap_or(0),
+                            last_seen_id
+                        ),
+                    });
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+
+        let output = format_wait_output(&collected_out, req.read_as_hex, req.max_chars);
+        let ctx = tail_events(&collected_out, req.context_after.saturating_add(1));
+        entry.last_read_event_id.fetch_max(last_seen_id, Ordering::Relaxed);
+        Ok(WaitOutcome {
+            status: "timeout".to_string(),
+            session_id: req.session_id,
+            matched_pattern: None,
+            matched_event_id: None,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            new_events: collected_out.len(),
+            output,
+            events: ctx,
+            next_cursor: last_seen_id,
+            still_running: true,
+            reason: None,
+            hint: format!(
+                "未命中关键字；任务可能仍在运行，可用 since_event_id={} 继续 session_wait，或用 session_history 查看",
+                last_seen_id
+            ),
+        })
     }
 
     pub async fn export_session_log(&self, session_id: &str) -> Result<String, String> {
@@ -1767,6 +2544,274 @@ pub fn strip_echoed_command<'a>(output: &'a str, command: &str) -> &'a str {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct WaitRequest {
+    pub session_id: String,
+    pub keywords: Vec<String>,
+    pub regex: Option<String>,
+    pub case_sensitive: bool,
+    pub preset: Option<String>,
+    pub quiet_ms: Option<u64>,
+    pub timeout_ms: u64,
+    pub since_event_id: Option<u64>,
+    pub context_after: usize,
+    pub max_chars: Option<usize>,
+    pub read_as_hex: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WaitOutcome {
+    pub status: String,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_event_id: Option<u64>,
+    pub elapsed_ms: u64,
+    pub new_events: usize,
+    pub output: String,
+    pub events: Vec<SessionEvent>,
+    pub next_cursor: u64,
+    pub still_running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub hint: String,
+}
+
+struct WaitGuard<'a> {
+    session_counter: &'a AtomicUsize,
+    global_counter: &'a AtomicUsize,
+}
+
+impl<'a> WaitGuard<'a> {
+    fn acquire(
+        session_counter: &'a AtomicUsize,
+        global_counter: &'a AtomicUsize,
+    ) -> Result<Self, String> {
+        let prev_sess = session_counter.fetch_add(1, Ordering::AcqRel);
+        if prev_sess >= MAX_WAITERS_PER_SESSION {
+            session_counter.fetch_sub(1, Ordering::AcqRel);
+            return Err(format!(
+                "Too many concurrent waiters on this session (limit: {})",
+                MAX_WAITERS_PER_SESSION
+            ));
+        }
+        let prev_global = global_counter.fetch_add(1, Ordering::AcqRel);
+        if prev_global >= MAX_GLOBAL_WAITERS {
+            global_counter.fetch_sub(1, Ordering::AcqRel);
+            session_counter.fetch_sub(1, Ordering::AcqRel);
+            return Err(format!(
+                "Too many global concurrent waiters (limit: {})",
+                MAX_GLOBAL_WAITERS
+            ));
+        }
+        Ok(Self {
+            session_counter,
+            global_counter,
+        })
+    }
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.global_counter.fetch_sub(1, Ordering::AcqRel);
+        self.session_counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct WaitMatcher {
+    keywords: Vec<String>,
+    keywords_lower: Vec<String>,
+    case_sensitive: bool,
+    regex: Option<regex::Regex>,
+}
+
+impl WaitMatcher {
+    fn from_request(req: &WaitRequest) -> Result<Self, String> {
+        let mut keywords: Vec<String> = req
+            .keywords
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let mut regex_pat = req.regex.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let mut case_sensitive = req.case_sensitive;
+
+        if let Some(ref preset_name) = req.preset {
+            let (p_kws, p_re, p_cs) = expand_wait_preset(preset_name)?;
+            keywords.extend(p_kws);
+            if regex_pat.is_none() {
+                regex_pat = p_re;
+            }
+            if p_cs {
+                case_sensitive = true;
+            }
+        }
+
+        if keywords.is_empty() && regex_pat.is_none() && req.quiet_ms.is_none() {
+            return Err(
+                "session_wait requires at least one of: keywords, regex, preset, or quiet_ms"
+                    .to_string(),
+            );
+        }
+
+        let regex = match regex_pat {
+            Some(pat) => {
+                let re = if case_sensitive {
+                    regex::Regex::new(&pat)
+                } else {
+                    regex::RegexBuilder::new(&pat).case_insensitive(true).build()
+                };
+                Some(re.map_err(|e| format!("Invalid wait regex '{}': {}", pat, e))?)
+            }
+            None => None,
+        };
+
+        let keywords_lower = keywords.iter().map(|k| k.to_lowercase()).collect();
+        Ok(Self {
+            keywords,
+            keywords_lower,
+            case_sensitive,
+            regex,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keywords.is_empty() && self.regex.is_none()
+    }
+
+    fn matches(&self, text: &str) -> Option<String> {
+        if !self.keywords.is_empty() {
+            if self.case_sensitive {
+                for kw in &self.keywords {
+                    if text.contains(kw) {
+                        return Some(kw.clone());
+                    }
+                }
+            } else {
+                let lower = text.to_lowercase();
+                for (kw, kw_l) in self.keywords.iter().zip(self.keywords_lower.iter()) {
+                    if lower.contains(kw_l) {
+                        return Some(kw.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ref re) = self.regex {
+            if re.is_match(text) {
+                return Some(re.as_str().to_string());
+            }
+        }
+        None
+    }
+}
+
+pub fn expand_wait_preset(preset: &str) -> Result<(Vec<String>, Option<String>, bool), String> {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "bitbake" => Ok((
+            vec![
+                "all succeeded".into(),
+                "ERROR:".into(),
+                "Summary:".into(),
+                "do_image_complete".into(),
+            ],
+            None,
+            false,
+        )),
+        "shell_prompt" => Ok((vec![], Some(r"(?m)(^|\n)[^\n]*[$#>] $".into()), true)),
+        "u_boot" | "uboot" => Ok((
+            vec![
+                "=>".into(),
+                "U-Boot SPL".into(),
+                "Hit any key to stop autoboot".into(),
+            ],
+            None,
+            false,
+        )),
+        "reboot" => Ok((
+            vec![
+                "reboot: Restarting system".into(),
+                "System halted".into(),
+                "login:".into(),
+            ],
+            None,
+            false,
+        )),
+        "login" => Ok((
+            vec![
+                "login:".into(),
+                "Password:".into(),
+                "~ #".into(),
+                "~ $".into(),
+            ],
+            None,
+            false,
+        )),
+        "linux_boot" => Ok((
+            vec![
+                "login:".into(),
+                "Kernel panic".into(),
+                "reboot: Restarting system".into(),
+                "Freeing unused kernel memory".into(),
+            ],
+            None,
+            false,
+        )),
+        "build_fail_fast" => Ok((
+            vec![
+                "error:".into(),
+                "fatal error:".into(),
+                "undefined reference".into(),
+                "Killed".into(),
+                "No space left on device".into(),
+            ],
+            None,
+            false,
+        )),
+        "idle_quiet" => Ok((vec![], None, false)),
+        other => Err(format!(
+            "Unknown preset '{}'. Valid presets: bitbake, shell_prompt, u_boot, reboot, login, linux_boot, build_fail_fast, idle_quiet",
+            other
+        )),
+    }
+}
+
+fn append_sliding_tail(tail: &mut String, chunk: &str, max_bytes: usize) {
+    tail.push_str(chunk);
+    if tail.len() > max_bytes {
+        let mut start = tail.len() - max_bytes;
+        while !tail.is_char_boundary(start) && start < tail.len() {
+            start += 1;
+        }
+        tail.drain(..start);
+    }
+}
+
+fn format_wait_output(events: &[SessionEvent], read_as_hex: bool, max_chars: Option<usize>) -> String {
+    if events.is_empty() {
+        return String::new();
+    }
+    let mut joined = String::new();
+    for ev in events {
+        if read_as_hex {
+            if let Some(ref hx) = ev.raw_hex {
+                joined.push_str(hx);
+                joined.push('\n');
+                continue;
+            }
+        }
+        joined.push_str(&ev.content);
+    }
+    format_for_ai(&joined, max_chars)
+}
+
+fn tail_events(events: &[SessionEvent], max_len: usize) -> Vec<SessionEvent> {
+    if events.len() <= max_len {
+        return events.to_vec();
+    }
+    events[events.len() - max_len..].to_vec()
+}
+
 /// Cleans ANSI escape codes, compacts progress bars/duplicates, and enforces a head+tail char budget for AI responses.
 pub fn format_for_ai(input: &str, max_chars: Option<usize>) -> String {
     let stripped = strip_ansi_sequences(input);
@@ -1854,5 +2899,306 @@ mod tests {
     fn strip_echo_partial_chunk_unchanged() {
         // Echo split across chunks: partial chunk alone must stay untouched.
         assert_eq!(strip_echoed_command("ls -l", "ls -la"), "ls -l");
+    }
+
+    struct MockConsoleSession {
+        rx_chunks: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
+        sent: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MockConsoleSession {
+        fn new() -> (
+            Self,
+            std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        ) {
+            let rx = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let s = Self {
+                rx_chunks: rx.clone(),
+                sent: sent.clone(),
+                closed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            (s, rx, sent)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::ConsoleSession for MockConsoleSession {
+        async fn send(&mut self, data: &[u8]) -> Result<(), String> {
+            self.sent.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+
+        async fn read(&mut self, timeout_ms: u64) -> Result<Vec<u8>, String> {
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_millis(timeout_ms.min(50));
+            loop {
+                if let Some(chunk) = self.rx_chunks.lock().unwrap().pop_front() {
+                    return Ok(chunk);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(Vec::new());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn close(&mut self) -> Result<(), String> {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn session_type(&self) -> &'static str {
+            "mock"
+        }
+
+        fn target(&self) -> &str {
+            "mock://test"
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_matches_keyword_split_across_chunks() {
+        let mgr = super::SessionManager::new();
+        let (mock, rx, _sent) = MockConsoleSession::new();
+        mgr.insert("s-split".into(), Box::new(mock)).await;
+
+        let rx_bg = rx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            rx_bg.lock().unwrap().push_back(b"Tasks: all suc".to_vec());
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            rx_bg.lock().unwrap().push_back(b"ceeded!\n".to_vec());
+        });
+
+        let res = mgr
+            .wait_for_session(super::WaitRequest {
+                session_id: "s-split".into(),
+                keywords: vec!["all succeeded".into()],
+                regex: None,
+                case_sensitive: false,
+                preset: None,
+                quiet_ms: None,
+                timeout_ms: 2_000,
+                since_event_id: Some(0),
+                context_after: 4,
+                max_chars: None,
+                read_as_hex: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(res.status, "matched");
+        assert_eq!(res.matched_pattern.as_deref(), Some("all succeeded"));
+        assert!(res.output.contains("all succeeded!"));
+        let _ = mgr.remove_and_close("s-split").await;
+    }
+
+    #[tokio::test]
+    async fn wait_timeout_returns_tail_and_cursor() {
+        let mgr = super::SessionManager::new();
+        let (mock, rx, _sent) = MockConsoleSession::new();
+        mgr.insert("s-timeout".into(), Box::new(mock)).await;
+
+        rx.lock().unwrap().push_back(b"compiling step 1/100\n".to_vec());
+
+        let res = mgr
+            .wait_for_session(super::WaitRequest {
+                session_id: "s-timeout".into(),
+                keywords: vec!["DONE".into()],
+                regex: None,
+                case_sensitive: false,
+                preset: None,
+                quiet_ms: None,
+                timeout_ms: 1_000,
+                since_event_id: Some(0),
+                context_after: 2,
+                max_chars: None,
+                read_as_hex: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(res.status, "timeout");
+        assert!(res.still_running);
+        assert!(res.new_events >= 1);
+        assert!(res.output.contains("compiling step 1/100"));
+        assert!(res.next_cursor >= 1);
+        let _ = mgr.remove_and_close("s-timeout").await;
+    }
+
+    #[tokio::test]
+    async fn wait_returns_closed_on_session_close() {
+        let mgr = super::SessionManager::new();
+        let (mock, _rx, _sent) = MockConsoleSession::new();
+        mgr.insert("s-close".into(), Box::new(mock)).await;
+
+        let mgr_bg = mgr.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = mgr_bg.remove_and_close("s-close").await;
+        });
+
+        let res = mgr
+            .wait_for_session(super::WaitRequest {
+                session_id: "s-close".into(),
+                keywords: vec!["NEVER_APPEARS".into()],
+                regex: None,
+                case_sensitive: false,
+                preset: None,
+                quiet_ms: None,
+                timeout_ms: 3_000,
+                since_event_id: Some(0),
+                context_after: 2,
+                max_chars: None,
+                read_as_hex: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(res.status, "closed");
+        assert!(!res.still_running);
+    }
+
+    #[tokio::test]
+    async fn wait_does_not_block_concurrent_send() {
+        let mgr = super::SessionManager::new();
+        let (mock, _rx, sent) = MockConsoleSession::new();
+        mgr.insert("s-send".into(), Box::new(mock)).await;
+
+        let mgr_wait = mgr.clone();
+        let wait_task = tokio::spawn(async move {
+            mgr_wait
+                .wait_for_session(super::WaitRequest {
+                    session_id: "s-send".into(),
+                    keywords: vec!["DONE".into()],
+                    regex: None,
+                    case_sensitive: false,
+                    preset: None,
+                    quiet_ms: None,
+                    timeout_ms: 2_000,
+                    since_event_id: Some(0),
+                    context_after: 2,
+                    max_chars: None,
+                    read_as_hex: false,
+                })
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let send_start = std::time::Instant::now();
+        let sess_arc = mgr.get("s-send").await.unwrap();
+        {
+            let mut guard = sess_arc.lock().await;
+            guard.send(b"\x03").await.unwrap();
+        }
+        // Must acquire session lock and send well before wait timeout (2000ms)
+        assert!(send_start.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(sent.lock().unwrap().as_slice(), &[b"\x03".to_vec()]);
+
+        let _ = mgr.remove_and_close("s-send").await;
+        let _ = wait_task.await;
+    }
+
+    #[tokio::test]
+    async fn wait_triggers_on_quiet_ms() {
+        let mgr = super::SessionManager::new();
+        let (mock, rx, _sent) = MockConsoleSession::new();
+        mgr.insert("s-quiet".into(), Box::new(mock)).await;
+
+        rx.lock().unwrap().push_back(b"burst output\n".to_vec());
+
+        let res = mgr
+            .wait_for_session(super::WaitRequest {
+                session_id: "s-quiet".into(),
+                keywords: vec![],
+                regex: None,
+                case_sensitive: false,
+                preset: Some("idle_quiet".into()),
+                quiet_ms: Some(150),
+                timeout_ms: 3_000,
+                since_event_id: Some(0),
+                context_after: 2,
+                max_chars: None,
+                read_as_hex: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(res.status, "matched");
+        assert_eq!(res.matched_pattern.as_deref(), Some("quiet_ms"));
+        assert!(res.output.contains("burst output"));
+        let _ = mgr.remove_and_close("s-quiet").await;
+    }
+
+    #[tokio::test]
+    async fn watcher_matches_split_chunk_with_precompiled_regex() {
+        let mgr = super::SessionManager::new();
+        let (mock, _rx, _sent) = MockConsoleSession::new();
+        mgr.insert("s-watch".into(), Box::new(mock)).await;
+        mgr.add_watcher(
+            r"Kernel\s+panic".into(),
+            true,
+            false,
+            Some("s-watch".into()),
+        )
+        .await
+        .unwrap();
+
+        mgr.record_event_raw("s-watch", "system", "out", "pump", "Kernel ", 7, None)
+            .await;
+        mgr.record_event_raw("s-watch", "system", "out", "pump", "panic!", 6, None)
+            .await;
+
+        let alerts = mgr.list_alerts(10).await;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].session_id, "s-watch");
+        let _ = mgr.remove_and_close("s-watch").await;
+    }
+
+    #[tokio::test]
+    async fn wait_cancel_drop_cleans_up_waiter_count() {
+        let mgr = super::SessionManager::new();
+        let (mock, _rx, _sent) = MockConsoleSession::new();
+        mgr.insert("s-cancel".into(), Box::new(mock)).await;
+
+        let mgr_wait = mgr.clone();
+        let handle = tokio::spawn(async move {
+            let _ = mgr_wait
+                .wait_for_session(super::WaitRequest {
+                    session_id: "s-cancel".into(),
+                    keywords: vec!["X".into()],
+                    regex: None,
+                    case_sensitive: false,
+                    preset: None,
+                    quiet_ms: None,
+                    timeout_ms: 5_000,
+                    since_event_id: Some(0),
+                    context_after: 2,
+                    max_chars: None,
+                    read_as_hex: false,
+                })
+                .await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        handle.abort();
+        let _ = handle.await;
+
+        let entry = mgr.sessions.read().await.get("s-cancel").cloned().unwrap();
+        assert_eq!(
+            entry
+                .active_waiters
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            mgr.global_waiters
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        let _ = mgr.remove_and_close("s-cancel").await;
     }
 }
