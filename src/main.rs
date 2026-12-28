@@ -154,11 +154,24 @@ async fn serve_http(cli: Cli, service_stop: Option<CancellationToken>) {
     let sessions = SessionManager::new();
     let profiles = ProfileStore::new();
 
+    let snapshot_path = std::env::var_os("REMOTE_CONSOLE_SNAPSHOT").map(std::path::PathBuf::from);
+    let stop_flag_path = std::env::var_os("REMOTE_CONSOLE_STOP_FLAG").map(std::path::PathBuf::from);
+
+    if let Some(ref snap_p) = snapshot_path {
+        if snap_p.exists() {
+            match sessions.restore_from_hot_reload_snapshot(snap_p).await {
+                Ok(n) => info!(restored_sessions = n, "Restored sessions from hot-reload snapshot"),
+                Err(e) => tracing::warn!(error = %e, "Failed to restore hot-reload snapshot"),
+            }
+        }
+    }
+
     let ct = CancellationToken::new();
     let config = StreamableHttpServerConfig::default().with_cancellation_token(ct.clone());
     let sessions_for_service = sessions.clone();
     let profiles_for_service = profiles.clone();
     let sessions_for_shutdown = sessions.clone();
+    let sessions_for_hot_reload = sessions.clone();
 
     let service: StreamableHttpService<ConsoleMcpServer, LocalSessionManager> =
         StreamableHttpService::new(
@@ -204,21 +217,54 @@ async fn serve_http(cli: Cli, service_stop: Option<CancellationToken>) {
         "remote-console-mcp (rmcp StreamableHttpService) listening"
     );
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            match service_stop {
-                Some(stop) => stop.cancelled().await,
-                None => {
-                    let _ = tokio::signal::ctrl_c().await;
+    let hot_reload_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    if let Some(stop_flag) = stop_flag_path.clone() {
+        let notify = hot_reload_notify.clone();
+        tokio::spawn(async move {
+            loop {
+                if stop_flag.exists() {
+                    notify.notify_waiters();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+    }
+
+    let hot_reload_notify_wait = hot_reload_notify.clone();
+    let snap_for_shutdown = snapshot_path.clone();
+    let ct_for_shutdown = ct.clone();
+    let server_fut = axum::serve(listener, router).with_graceful_shutdown(async move {
+        match service_stop {
+            Some(stop) => stop.cancelled().await,
+            None => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        info!("Shutting down remote-console-mcp, flushing session archives...");
+        let flushed = sessions_for_shutdown.flush_all_active_archives().await;
+        info!(flushed_sessions = flushed, "Session archives flushed");
+        ct.cancel();
+    });
+
+    tokio::select! {
+        res = server_fut => {
+            if let Err(e) = res {
+                panic!("HTTP server error: {}", e);
+            }
+        }
+        _ = hot_reload_notify_wait.notified() => {
+            info!("Hot-reload stop signal received; exporting active sessions...");
+            if let Some(ref snap_p) = snap_for_shutdown {
+                match sessions_for_hot_reload.export_hot_reload_snapshot_and_close(snap_p).await {
+                    Ok(n) => info!(exported_sessions = n, "Hot-reload snapshot exported"),
+                    Err(e) => tracing::warn!(error = %e, "Failed to export hot-reload snapshot"),
                 }
             }
-            info!("Shutting down remote-console-mcp, flushing session archives...");
-            let flushed = sessions_for_shutdown.flush_all_active_archives().await;
-            info!(flushed_sessions = flushed, "Session archives flushed");
-            ct.cancel();
-        })
-        .await
-        .expect("HTTP server error");
+            ct_for_shutdown.cancel();
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    }
 }
 
 fn main() {
@@ -394,7 +440,12 @@ mod hot_reload {
         }
     }
 
-    fn spawn_worker(live_exe: &Path, cli: &Cli) -> std::io::Result<tokio::process::Child> {
+    fn spawn_worker(
+        live_exe: &Path,
+        cli: &Cli,
+        snapshot_path: &Path,
+        stop_flag_path: &Path,
+    ) -> std::io::Result<tokio::process::Child> {
         let mut cmd = tokio::process::Command::new(live_exe);
         cmd.arg("--worker")
             .arg("--listen")
@@ -402,7 +453,9 @@ mod hot_reload {
             .arg("--path")
             .arg(&cli.path)
             .arg("--allowed-origins")
-            .arg(&cli.allowed_origins);
+            .arg(&cli.allowed_origins)
+            .env("REMOTE_CONSOLE_SNAPSHOT", snapshot_path)
+            .env("REMOTE_CONSOLE_STOP_FLAG", stop_flag_path);
         if let Some(tok) = &cli.auth_token {
             cmd.arg("--auth-token").arg(tok);
         }
@@ -420,7 +473,15 @@ mod hot_reload {
             .to_path_buf();
         cleanup_live_exes(&exe_dir, None);
 
+        let handoff_dir = exe_dir.join("hot_reload_state");
+        let _ = std::fs::create_dir_all(&handoff_dir);
+        let snapshot_path = handoff_dir.join("snapshot.json");
+        let _ = std::fs::remove_file(&snapshot_path);
+
         let mut seq: u64 = 1;
+        let mut stop_flag_path = handoff_dir.join(format!("stop.{}.flag", seq));
+        let _ = std::fs::remove_file(&stop_flag_path);
+
         let (init_src, mut current_mtime, mut current_len) =
             newest_candidate(&self_exe).unwrap_or((self_exe.clone(), SystemTime::UNIX_EPOCH, 0));
         let mut live_exe = exe_dir.join(format!("remote-console-mcp.live.{}.exe", seq));
@@ -430,7 +491,7 @@ mod hot_reload {
             return;
         }
         info!(source = %init_src.display(), live = %live_exe.display(), "Starting hot-reloadable worker");
-        let mut child = match spawn_worker(&live_exe, &cli) {
+        let mut child = match spawn_worker(&live_exe, &cli, &snapshot_path, &stop_flag_path) {
             Ok(c) => c,
             Err(e) => {
                 warn!(error = %e, "Worker spawn failed, falling back to direct serve_http");
@@ -452,15 +513,21 @@ mod hot_reload {
                     }
                 } => {
                     info!("Supervisor shutting down worker...");
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let _ = std::fs::write(&stop_flag_path, b"shutdown");
+                    if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    let _ = std::fs::remove_file(&stop_flag_path);
+                    let _ = std::fs::remove_file(&snapshot_path);
                     cleanup_live_exes(&exe_dir, None);
                     break;
                 }
                 status = child.wait() => {
                     warn!(?status, "Worker exited unexpectedly; restarting in 1s");
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    match spawn_worker(&live_exe, &cli) {
+                    let _ = std::fs::remove_file(&stop_flag_path);
+                    match spawn_worker(&live_exe, &cli, &snapshot_path, &stop_flag_path) {
                         Ok(c) => child = c,
                         Err(e) => {
                             warn!(error = %e, "Worker respawn failed");
@@ -480,10 +547,18 @@ mod hot_reload {
                                         pending = None;
                                         continue;
                                     }
-                                    info!(new_source = %cand_path.display(), "Detected newer binary; hot-restarting worker...");
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    match spawn_worker(&next_live, &cli) {
+                                    info!(new_source = %cand_path.display(), "Detected newer binary; graceful hot-restarting worker...");
+                                    let _ = std::fs::write(&stop_flag_path, b"reload");
+                                    if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                                        warn!("Worker did not exit in 5s during hot-reload; force killing");
+                                        let _ = child.kill().await;
+                                        let _ = child.wait().await;
+                                    }
+                                    let _ = std::fs::remove_file(&stop_flag_path);
+                                    stop_flag_path = handoff_dir.join(format!("stop.{}.flag", seq));
+                                    let _ = std::fs::remove_file(&stop_flag_path);
+
+                                    match spawn_worker(&next_live, &cli, &snapshot_path, &stop_flag_path) {
                                         Ok(new_child) => {
                                             child = new_child;
                                             let old_live = live_exe;
