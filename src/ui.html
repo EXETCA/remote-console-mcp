@@ -2145,13 +2145,47 @@
       }
     });
 
-    el.spectatorPane.addEventListener('keydown', async (e) => {
+    let termKeyBuf = '';
+    let termKeyTimer = null;
+    async function flushTermKeyBuf() {
+      if (termKeyTimer) {
+        clearTimeout(termKeyTimer);
+        termKeyTimer = null;
+      }
+      if (!termKeyBuf || !state.selectedId || state.selectedStatus !== 'active') {
+        termKeyBuf = '';
+        return;
+      }
+      const payload = termKeyBuf;
+      termKeyBuf = '';
+      const sid = state.selectedId;
+      await fetch(`/api/sessions/${encodeURIComponent(sid)}/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ data: payload, append_newline: false }),
+      });
+      if (el.currentTitle.textContent.includes('(TMUX)')) {
+        setTimeout(async () => {
+          try {
+            const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/screen`);
+            if (res.ok) {
+              const data = await res.json();
+              if (data.supported) el.spectatorPane.textContent = data.screen || '(空画布)';
+            }
+          } catch {}
+        }, 80);
+      }
+    }
+
+    el.spectatorPane.addEventListener('keydown', (e) => {
       if (!state.selectedId || state.selectedStatus !== 'active' || state.viewMode !== 'spectator') return;
       let seq = null;
+      let immediate = false;
       if (e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
         const code = e.key.toLowerCase().charCodeAt(0);
         if (code >= 97 && code <= 122) {
           seq = String.fromCharCode(code - 96);
+          immediate = true;
         }
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         const keyMap = {
@@ -2171,27 +2205,18 @@
         };
         if (keyMap[e.key] !== undefined) {
           seq = keyMap[e.key];
+          immediate = (e.key === 'Escape' || e.key === 'Enter');
         } else if (e.key.length === 1) {
           seq = e.key;
         }
       }
       if (seq === null) return;
       e.preventDefault();
-      await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/send`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ data: seq, append_newline: false }),
-      });
-      if (el.currentTitle.textContent.includes('(TMUX)')) {
-        setTimeout(async () => {
-          try {
-            const res = await fetch(`/api/sessions/${encodeURIComponent(state.selectedId)}/screen`);
-            if (res.ok) {
-              const data = await res.json();
-              if (data.supported) el.spectatorPane.textContent = data.screen || '(空画布)';
-            }
-          } catch {}
-        }, 80);
+      termKeyBuf += seq;
+      if (immediate || termKeyBuf.length >= 64) {
+        flushTermKeyBuf();
+      } else if (!termKeyTimer) {
+        termKeyTimer = setTimeout(flushTermKeyBuf, 120);
       }
     });
 
