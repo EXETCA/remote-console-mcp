@@ -1750,8 +1750,11 @@ impl ConsoleMcpServer {
         };
         let owned = self.sessions.list_owned_tmux_sessions(&args.session_id).await;
         let shell_cmd = concat!(
+            "if command -v tmux >/dev/null 2>&1; then ",
+            "printf '__TMUX_AVAIL__|1\\n'; ",
             "tmux ls -F \"__TS__|#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
-            "tmux list-windows -a -F \"__TW__|#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true\n"
+            "tmux list-windows -a -F \"__TW__|#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true; ",
+            "else printf '__TMUX_AVAIL__|0\\n'; fi\n"
         );
         let mut guard = sess_arc.lock().await;
         if let Err(e) = guard.send(shell_cmd.as_bytes()).await {
@@ -1761,16 +1764,21 @@ impl ConsoleMcpServer {
         drop(guard);
         let raw = format_for_ai(&String::from_utf8_lossy(&bytes), None);
 
+        let mut tmux_available = false;
+        let mut saw_avail_marker = false;
         let mut sessions_out = Vec::new();
         let mut windows_out = Vec::new();
         for line in raw.lines() {
             let l = line.trim();
-            if l.contains("#{session_name}") || l.contains("tmux ls") || l.contains("tmux list-windows") {
+            if l.contains("#{session_name}") || l.contains("tmux ls") || l.contains("tmux list-windows") || l.contains("command -v") || l.contains("printf ") {
                 continue;
             }
-            if let Some(rest) = l.strip_prefix("__TS__|") {
+            if let Some(av) = l.strip_prefix("__TMUX_AVAIL__|") {
+                saw_avail_marker = true;
+                tmux_available = av.trim() == "1";
+            } else if let Some(rest) = l.strip_prefix("__TS__|") {
                 let parts: Vec<&str> = rest.split('|').collect();
-                if parts.len() >= 3 && !parts[0].is_empty() {
+                if parts.len() >= 3 && !parts[0].is_empty() && !parts[0].starts_with("_mcp_v_") {
                     let name = parts[0].to_string();
                     if !sessions_out.iter().any(|s: &serde_json::Value| s["name"] == name) {
                         sessions_out.push(json!({
@@ -1783,7 +1791,7 @@ impl ConsoleMcpServer {
                 }
             } else if let Some(rest) = l.strip_prefix("__TW__|") {
                 let parts: Vec<&str> = rest.split('|').collect();
-                if parts.len() >= 5 && !parts[0].is_empty() {
+                if parts.len() >= 5 && !parts[0].is_empty() && !parts[0].starts_with("_mcp_v_") {
                     let sess_name = parts[0];
                     let win_idx = parts[1];
                     let target = format!("{}:{}", sess_name, win_idx);
@@ -1817,8 +1825,12 @@ impl ConsoleMcpServer {
             }
         }
 
+        if !saw_avail_marker && (!sessions_out.is_empty() || !windows_out.is_empty()) {
+            tmux_available = true;
+        }
         ok_json(json!({
             "session_id": args.session_id,
+            "tmux_available": tmux_available,
             "owned_tmux_sessions": owned,
             "sessions": sessions_out,
             "windows": windows_out,

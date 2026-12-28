@@ -1006,20 +1006,31 @@ fn strip_ansi_simple(s: &str) -> String {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                for nc in chars.by_ref() {
-                    if ('@'..='~').contains(&nc) {
-                        break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
                     }
                 }
-            } else if matches!(chars.peek(), Some(']')) {
-                chars.next();
-                for nc in chars.by_ref() {
-                    if nc == '\x07' {
-                        break;
+                Some(']') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if nc == '\x07' {
+                            break;
+                        }
                     }
                 }
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    let _ = chars.next();
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
             }
         } else if c != '\r' {
             out.push(c);
@@ -1064,23 +1075,31 @@ async fn run_tmux_cmd_web(st: &WebState, id: &str, cmd: &str, marker: Option<&st
 async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Response {
     let owned = st.sessions.list_owned_tmux_sessions(&id).await;
     let cmd = concat!(
+        "if command -v tmux >/dev/null 2>&1; then ",
+        "printf '__TMUX_AVAIL__|1\\n'; ",
         "tmux ls -F \"__TS__|#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
         "tmux list-panes -a -F \"__TP__|#{session_name}|#{window_index}|#{window_name}|#{pane_index}|#{pane_id}|#{pane_active}|#{pane_current_command}\" 2>/dev/null || true; ",
+        "else printf '__TMUX_AVAIL__|0\\n'; fi; ",
         "printf '__TMUX_DONE__\\n'\n"
     );
     match run_tmux_cmd_web(&st, &id, cmd, Some("__TMUX_DONE__"), 2500).await {
         Ok(raw) => {
+            let mut tmux_available = false;
+            let mut saw_avail_marker = false;
             let mut sessions = Vec::new();
             let mut windows = Vec::new();
             let mut panes = Vec::new();
             for line in raw.lines() {
                 let l = line.trim();
-                if l.contains("#{session_name}") || l.contains("tmux ls") || l.contains("tmux list-panes") || l.contains("printf ") {
+                if l.contains("#{session_name}") || l.contains("tmux ls") || l.contains("tmux list-panes") || l.contains("printf ") || l.contains("command -v") {
                     continue;
                 }
-                if let Some(rest) = l.strip_prefix("__TS__|") {
+                if let Some(av) = l.strip_prefix("__TMUX_AVAIL__|") {
+                    saw_avail_marker = true;
+                    tmux_available = av.trim() == "1";
+                } else if let Some(rest) = l.strip_prefix("__TS__|") {
                     let p: Vec<&str> = rest.split('|').collect();
-                    if p.len() >= 3 && !p[0].is_empty() {
+                    if p.len() >= 3 && !p[0].is_empty() && !p[0].starts_with("_mcp_v_") {
                         let name = p[0].to_string();
                         if !sessions.iter().any(|s: &serde_json::Value| s["name"] == name) {
                             sessions.push(json!({
@@ -1093,7 +1112,7 @@ async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Re
                     }
                 } else if let Some(rest) = l.strip_prefix("__TP__|") {
                     let p: Vec<&str> = rest.split('|').collect();
-                    if p.len() >= 7 && !p[0].is_empty() {
+                    if p.len() >= 7 && !p[0].is_empty() && !p[0].starts_with("_mcp_v_") {
                         let sess_name = p[0];
                         let win_idx = p[1];
                         let win_name = p[2];
@@ -1144,7 +1163,10 @@ async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Re
                     }
                 }
             }
-            Json(json!({ "sessions": sessions, "windows": windows, "panes": panes })).into_response()
+            if !saw_avail_marker && (!sessions.is_empty() || !windows.is_empty() || !panes.is_empty()) {
+                tmux_available = true;
+            }
+            Json(json!({ "tmux_available": tmux_available, "sessions": sessions, "windows": windows, "panes": panes })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }

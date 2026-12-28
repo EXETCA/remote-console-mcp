@@ -803,6 +803,7 @@
         out = out
           .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
           .replace(/\x1b\][^\x07]*\x07/g, '')
+          .replace(/\x1b[()*+][ -~]/g, '')
           .replace(/\x1b./g, '');
       }
       return out.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
@@ -1007,8 +1008,13 @@
       renderEvents(true);
 
       if (data.status === 'active') {
-        if (data.session_type !== 'ingest') {
-          refreshTmuxList(id).catch(() => {});
+        if (data.session_type !== 'ingest' && data.session_type !== 'tmux') {
+          el.tmuxBtn.disabled = true;
+          el.tmuxBtn.title = '正在检测远端 tmux...';
+          refreshTmuxList(id).catch(() => {
+            el.tmuxBtn.disabled = true;
+            el.tmuxBtn.title = '远端未安装 tmux 或检测失败';
+          });
         }
         const es = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events`);
         es.addEventListener('session_event', (msg) => {
@@ -1261,7 +1267,10 @@
       el.ctrlCBtn.disabled = !isActive;
       el.readNowBtn.disabled = !isActive;
       el.fsBtn.disabled = !(isActive && el.currentTitle.textContent.includes('(SSH)'));
-      el.tmuxBtn.disabled = !(isActive && !el.currentTitle.textContent.includes('(INGEST)'));
+      if (!isActive || el.currentTitle.textContent.includes('(INGEST)') || el.currentTitle.textContent.includes('(TMUX)')) {
+        el.tmuxBtn.disabled = true;
+        el.tmuxCount.textContent = '0';
+      }
       el.closeSessBtn.disabled = !isActive;
       el.exportLogBtn.disabled = !(state.selectedId || state.selectedArchiveId);
     }
@@ -1890,6 +1899,15 @@
       const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/tmux`);
       if (!res.ok) return;
       const data = await res.json();
+      if (data.tmux_available === false) {
+        el.tmuxBtn.disabled = true;
+        el.tmuxBtn.title = '远端主机未安装 tmux (已自动禁用)';
+        el.tmuxCount.textContent = '无';
+        el.tmuxList.innerHTML = '<div style="color:var(--text-muted);font-size:12px;">远端主机未安装 tmux</div>';
+        return;
+      }
+      el.tmuxBtn.disabled = false;
+      el.tmuxBtn.title = '管理远端 TMUX 会话与窗口映射 (自动运行 tmux ls)';
       const sessions = data.sessions || [];
       const windows = data.windows || [];
       const panes = data.panes || [];
@@ -1921,13 +1939,16 @@
         const ownedBadge = item.owned
           ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(56,139,253,0.2);color:#58a6ff;">本会话</span>'
           : '';
+        const mounted = state.sessions.find(s => s.status === 'active' && s.session_type === 'tmux' && s.target.endsWith(' · ' + item.target));
+        const actionBtns = mounted
+          ? `<button class="primary tmux-jump-card-btn" data-sid="${escapeHtml(mounted.session_id)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;" title="已挂载为 ${escapeHtml(mounted.session_id)}，点击切换过去">已挂载 · 切换</button>`
+          : `<button class="primary tmux-attach-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;" title="将此 TMUX 窗口挂载为左侧活动会话，供 AI 与人工独立操作">挂载会话</button><button class="danger tmux-kill-win-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;">关闭</button>`;
         return `<div class="tmux-win-item" data-target="${escapeHtml(item.target)}" style="cursor:pointer;padding:8px 10px;border-radius:6px;border:1px solid ${isSel ? 'var(--accent)' : 'var(--border)'};background:${isSel ? 'rgba(56,139,253,0.12)' : 'rgba(255,255,255,0.02)'};display:flex;flex-direction:column;gap:4px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
             <strong style="font-family:var(--mono);font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.target)} · ${escapeHtml(item.name)}</strong>
             <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
               ${statusBadge}${ownedBadge}
-              <button class="primary tmux-attach-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;" title="将此 TMUX 窗口挂载为左侧活动会话，供 AI 与人工独立操作">挂载会话</button>
-              <button class="danger tmux-kill-win-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;">关闭</button>
+              ${actionBtns}
             </div>
           </div>
           <div style="font-family:var(--mono);font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between;">
@@ -1939,6 +1960,14 @@
 
       el.tmuxList.querySelectorAll('.tmux-win-item').forEach(node => {
         node.addEventListener('click', () => selectTmuxWindow(node.dataset.target));
+      });
+      el.tmuxList.querySelectorAll('.tmux-jump-card-btn').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          el.tmuxModal.style.display = 'none';
+          stopTmuxAutoCap();
+          await selectSession(btn.dataset.sid, 'active');
+        });
       });
       el.tmuxList.querySelectorAll('.tmux-attach-card-btn').forEach(btn => {
         btn.addEventListener('click', async (e) => {

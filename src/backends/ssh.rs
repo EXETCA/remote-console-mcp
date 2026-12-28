@@ -493,7 +493,7 @@ impl ConsoleSession for SshSession {
         let view_sess = format!("_mcp_v_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
 
         let mut script = format!(
-            "tmux new-session -d -t '{b}' -s '{v}' 2>/dev/null || true; ",
+            "tmux new-session -d -t '{b}' -s '{v}' 2>/dev/null || true; tmux set-option -t '{v}' window-size latest 2>/dev/null || true; tmux set-option -t '{v}' status off 2>/dev/null || true; ",
             b = base_sess,
             v = view_sess
         );

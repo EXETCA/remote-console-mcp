@@ -170,20 +170,31 @@ impl VirtualTmuxSession {
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '\x1b' {
-                if matches!(chars.peek(), Some('[')) {
-                    chars.next();
-                    for nc in chars.by_ref() {
-                        if ('@'..='~').contains(&nc) {
-                            break;
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for nc in chars.by_ref() {
+                            if ('@'..='~').contains(&nc) {
+                                break;
+                            }
                         }
                     }
-                } else if matches!(chars.peek(), Some(']')) {
-                    chars.next();
-                    for nc in chars.by_ref() {
-                        if nc == '\x07' {
-                            break;
+                    Some(']') => {
+                        chars.next();
+                        for nc in chars.by_ref() {
+                            if nc == '\x07' {
+                                break;
+                            }
                         }
                     }
+                    Some('(' | ')' | '*' | '+') => {
+                        chars.next();
+                        let _ = chars.next();
+                    }
+                    Some(_) => {
+                        let _ = chars.next();
+                    }
+                    None => {}
                 }
             } else if c != '\r' {
                 out.push(c);
@@ -1500,12 +1511,27 @@ impl SessionManager {
         custom_id: Option<String>,
     ) -> Result<(SessionId, &'static str, String), String> {
         let parent_arc = self.get(parent_session_id).await?;
-        let (plan_a_res, parent_target) = {
+        let (plan_a_res, parent_target, parent_type) = {
             let guard = parent_arc.lock().await;
             let pt = guard.target().to_string();
+            let ptype = guard.session_type();
+            if ptype == "tmux" {
+                return Err("Cannot attach TMUX from an already-attached TMUX session".to_string());
+            }
             let res = guard.open_tmux_attach(tmux_target).await;
-            (res, pt)
+            (res, pt, ptype)
         };
+        let _ = parent_type;
+
+        let expected_display = format!("{} · {}", parent_target, tmux_target);
+        {
+            let guard = self.sessions.read().await;
+            for (eid, entry) in guard.iter() {
+                if entry.session_type == "tmux" && entry.target == expected_display {
+                    return Ok((eid.clone(), "existing", entry.target.clone()));
+                }
+            }
+        }
 
         let (backend, mode): (Box<dyn ConsoleSession>, &'static str) = match plan_a_res {
             Ok(sess) => (sess, "ssh-channel"),
