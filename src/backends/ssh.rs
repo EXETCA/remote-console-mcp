@@ -485,40 +485,8 @@ impl ConsoleSession for SshSession {
             return Err("Invalid tmux target".to_string());
         }
 
-        let (base_sess, win_part) = match trimmed.split_once(':') {
-            Some((s, w)) => (s, Some(w)),
-            None => (trimmed, None),
-        };
-        let win_idx = win_part.map(|w| w.split('.').next().unwrap_or(w));
-        let view_sess = format!("_mcp_v_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-
-        let mut script = format!(
-            "tmux new-session -d -t '{b}' -s '{v}' 2>/dev/null || true; tmux set-option -t '{v}' window-size latest 2>/dev/null || true; tmux set-option -t '{v}' status off 2>/dev/null || true; ",
-            b = base_sess,
-            v = view_sess
-        );
-        if let Some(wi) = win_idx {
-            script.push_str(&format!(
-                "tmux select-window -t '{v}:{wi}' 2>/dev/null || true; ",
-                v = view_sess,
-                wi = wi
-            ));
-        }
-        if let Some(wp) = win_part {
-            if wp.contains('.') {
-                script.push_str(&format!(
-                    "tmux select-pane -t '{v}:{wp}' 2>/dev/null || true; ",
-                    v = view_sess,
-                    wp = wp
-                ));
-            }
-        }
-        script.push_str(&format!(
-            "if tmux has-session -t '{v}' 2>/dev/null; then tmux attach-session -t '{v}'; tmux kill-session -t '{v}' 2>/dev/null || true; else tmux attach-session -t '{b}'; fi",
-            v = view_sess,
-            b = base_sess
-        ));
-
+        // Open a dedicated non-PTY SSH shell channel for clean, isolated capture-pane + send-keys
+        // (avoids 2D ncurses TUI redraws, split-pane crosstalk, and _mcp_v_* view sessions).
         let mut channel = self
             .handle
             .channel_open_session()
@@ -526,14 +494,9 @@ impl ConsoleSession for SshSession {
             .map_err(|e| format!("Failed to open SSH tmux channel: {}", e))?;
 
         channel
-            .request_pty(false, "xterm-256color", 120, 40, 0, 0, &[])
+            .request_shell(false)
             .await
-            .map_err(|e| format!("Failed to request PTY for tmux: {}", e))?;
-
-        channel
-            .exec(true, script)
-            .await
-            .map_err(|e| format!("Failed to exec tmux attach: {}", e))?;
+            .map_err(|e| format!("Failed to request shell for tmux channel: {}", e))?;
 
         let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(256);
         let (close_tx, mut close_rx) = oneshot::channel::<()>();
@@ -554,8 +517,6 @@ impl ConsoleSession for SshSession {
             loop {
                 tokio::select! {
                     _ = &mut close_rx => {
-                        let _ = channel.data(&b"\x02d"[..]).await;
-                        tokio::time::sleep(Duration::from_millis(80)).await;
                         let _ = channel.eof().await;
                         let _ = channel.close().await;
                         reason = "Detached tmux channel".to_string();
@@ -614,9 +575,9 @@ impl ConsoleSession for SshSession {
             notify_bg.notify_waiters();
         });
 
-        Ok(Box::new(Self {
-            target: display_target,
-            session_type_label: "tmux",
+        let quiet_ssh: Box<dyn ConsoleSession> = Box::new(Self {
+            target: display_target.clone(),
+            session_type_label: "ssh",
             disconnect_on_close: false,
             handle: self.handle.clone(),
             input_tx,
@@ -624,7 +585,13 @@ impl ConsoleSession for SshSession {
             notify,
             close_tx: Some(close_tx),
             remote_os: self.remote_os,
-        }))
+        });
+
+        Ok(Box::new(crate::session::VirtualTmuxSession::new(
+            Arc::new(Mutex::new(quiet_ssh)),
+            trimmed.to_string(),
+            display_target,
+        )))
     }
 
     async fn upload_file(&mut self, remote_path: &str, data: &[u8]) -> Result<usize, String> {
