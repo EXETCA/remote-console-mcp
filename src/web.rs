@@ -1078,7 +1078,7 @@ async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Re
         "if command -v tmux >/dev/null 2>&1; then ",
         "printf '__TMUX_AVAIL__|1\\n'; ",
         "tmux ls -F \"__TS__|#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
-        "tmux list-panes -a -F \"__TP__|#{session_name}|#{window_index}|#{window_name}|#{pane_index}|#{pane_id}|#{pane_active}|#{pane_current_command}\" 2>/dev/null || true; ",
+        "tmux list-panes -a -F \"__TP__|#{session_name}|#{window_index}|#{window_name}|#{pane_index}|#{pane_id}|#{pane_active}|#{pane_current_command}|#{alternate_on}\" 2>/dev/null || true; ",
         "else printf '__TMUX_AVAIL__|0\\n'; fi; ",
         "printf '__TMUX_DONE__\\n'\n"
     );
@@ -1120,6 +1120,7 @@ async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Re
                         let pane_id = p[4];
                         let active = p[5] == "1";
                         let command = p[6];
+                        let alternate_on = p.get(7).copied() == Some("1");
                         let win_target = format!("{}:{}", sess_name, win_idx);
                         let pane_target = format!("{}:{}.{}", sess_name, win_idx, pane_idx);
                         if !windows.iter().any(|w: &serde_json::Value| w["target"] == win_target) {
@@ -1129,6 +1130,7 @@ async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Re
                                 "name": win_name,
                                 "active": active,
                                 "command": command,
+                                "alternate_on": alternate_on,
                                 "target": win_target,
                             }));
                         }
@@ -1141,6 +1143,7 @@ async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Re
                                 "pane_id": pane_id,
                                 "active": active,
                                 "command": command,
+                                "alternate_on": alternate_on,
                                 "target": pane_target,
                             }));
                         }

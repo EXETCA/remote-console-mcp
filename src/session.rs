@@ -147,6 +147,7 @@ pub struct VirtualTmuxSession {
     tmux_target: String,
     display_target: String,
     last_lines: Vec<String>,
+    in_alt_screen: bool,
     closed: bool,
 }
 
@@ -161,6 +162,7 @@ impl VirtualTmuxSession {
             tmux_target,
             display_target,
             last_lines: Vec::new(),
+            in_alt_screen: false,
             closed: false,
         }
     }
@@ -252,8 +254,8 @@ impl ConsoleSession for VirtualTmuxSession {
         tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
 
         let cmd = format!(
-            "printf '__VCAP_B__\\n'; tmux capture-pane -t {} -J -p -S -120 2>/dev/null || true; printf '__VCAP_E__\\n'\n",
-            self.tmux_target
+            "printf '__VCAP_B__|'; tmux display-message -p -t {t} '#{{alternate_on}}|#{{pane_current_command}}' 2>/dev/null || printf '0|\\n'; tmux capture-pane -t {t} -J -p -S -120 2>/dev/null || true; printf '__VCAP_E__\\n'\n",
+            t = self.tmux_target
         );
         let raw = {
             let mut guard = self.parent.lock().await;
@@ -282,11 +284,20 @@ impl ConsoleSession for VirtualTmuxSession {
             Self::strip_ansi(&acc)
         };
 
+        let mut alt_on = false;
+        let mut alt_cmd = String::new();
         let mut lines = Vec::new();
         let mut in_cap = false;
         for line in raw.lines() {
             let t = line.trim();
-            if t.contains("capture-pane") || t.contains("printf") {
+            if t.contains("capture-pane") || t.contains("display-message") || t.contains("printf") {
+                continue;
+            }
+            if let Some(meta) = t.strip_prefix("__VCAP_B__|") {
+                in_cap = true;
+                let mut parts = meta.splitn(2, '|');
+                alt_on = parts.next().unwrap_or("0").trim() == "1";
+                alt_cmd = parts.next().unwrap_or("").trim().to_string();
                 continue;
             }
             if t == "__VCAP_B__" || t.ends_with("__VCAP_B__") {
@@ -312,8 +323,30 @@ impl ConsoleSession for VirtualTmuxSession {
         while lines.last().is_some_and(|l| l.trim().is_empty()) {
             lines.pop();
         }
-        if lines.is_empty() || lines == self.last_lines {
+
+        if alt_on {
+            if !self.in_alt_screen {
+                self.in_alt_screen = true;
+                self.last_lines.clear();
+                let label = if alt_cmd.is_empty() { "TUI" } else { alt_cmd.as_str() };
+                let msg = format!(
+                    "[进入全屏 TUI ({}) — 已暂停行级增量刷屏；可发送 :q / q 退出或用 tmux_capture 查看当前画布]\n",
+                    label
+                );
+                return Ok(msg.into_bytes());
+            }
             return Ok(Vec::new());
+        }
+
+        let mut prefix_notice: Option<String> = None;
+        if self.in_alt_screen {
+            self.in_alt_screen = false;
+            self.last_lines.clear();
+            prefix_notice = Some("[已退出全屏 TUI，恢复命令行增量流]\n".to_string());
+        }
+
+        if lines.is_empty() || lines == self.last_lines {
+            return Ok(prefix_notice.map(|s| s.into_bytes()).unwrap_or_default());
         }
 
         // Compute newly added suffix lines compared to last_lines
@@ -330,7 +363,6 @@ impl ConsoleSession for VirtualTmuxSession {
         let delta: Vec<String> = if overlap > 0 {
             lines[overlap..].to_vec()
         } else {
-            // Find longest common prefix
             let mut lcp = 0usize;
             while lcp < self.last_lines.len()
                 && lcp < lines.len()
@@ -342,9 +374,10 @@ impl ConsoleSession for VirtualTmuxSession {
         };
         self.last_lines = lines;
         if delta.is_empty() {
-            return Ok(Vec::new());
+            return Ok(prefix_notice.map(|s| s.into_bytes()).unwrap_or_default());
         }
-        let mut out = delta.join("\n");
+        let mut out = prefix_notice.unwrap_or_default();
+        out.push_str(&delta.join("\n"));
         out.push('\n');
         Ok(out.into_bytes())
     }

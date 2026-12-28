@@ -1916,6 +1916,7 @@
         session: p.session,
         name: p.window_name,
         command: p.command,
+        alternate_on: !!p.alternate_on,
         attached: (sessions.find(s => s.name === p.session) || {}).attached || false,
         owned: (sessions.find(s => s.name === p.session) || {}).owned || false,
       })) : windows.map(w => ({
@@ -1923,6 +1924,7 @@
         session: w.session,
         name: w.name,
         command: w.command,
+        alternate_on: !!w.alternate_on,
         attached: (sessions.find(s => s.name === w.session) || {}).attached || false,
         owned: (sessions.find(s => s.name === w.session) || {}).owned || false,
       }));
@@ -1939,6 +1941,9 @@
         const ownedBadge = item.owned
           ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(56,139,253,0.2);color:#58a6ff;">本会话</span>'
           : '';
+        const tuiBadge = item.alternate_on
+          ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(210,153,34,0.22);color:#e3b341;" title="全屏 TUI 程序，已暂停行级刷屏">TUI</span>'
+          : '';
         const activeList = state.active || [];
         const mounted = activeList.find(s => s.status === 'active' && s.session_type === 'tmux' && (s.target || '').endsWith(' · ' + item.target));
         const actionBtns = mounted
@@ -1948,7 +1953,7 @@
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
             <strong style="font-family:var(--mono);font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.target)} · ${escapeHtml(item.name)}</strong>
             <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
-              ${statusBadge}${ownedBadge}
+              ${statusBadge}${ownedBadge}${tuiBadge}
               ${actionBtns}
             </div>
           </div>
