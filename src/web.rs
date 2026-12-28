@@ -1000,6 +1000,33 @@ fn validate_tmux_target_web(s: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn strip_ansi_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if nc == '\x07' {
+                        break;
+                    }
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
 async fn run_tmux_cmd_web(st: &WebState, id: &str, cmd: &str, marker: Option<&str>, timeout_ms: u64) -> Result<String, String> {
     let sess_arc = st.sessions.get(id).await?;
     let mut guard = sess_arc.lock().await;
@@ -1016,7 +1043,11 @@ async fn run_tmux_cmd_web(st: &WebState, id: &str, cmd: &str, marker: Option<&st
             if !bytes.is_empty() {
                 acc.push_str(&String::from_utf8_lossy(&bytes));
                 if let Some(m) = marker {
-                    if acc.lines().any(|l| l.trim() == m) {
+                    let clean = strip_ansi_simple(&acc);
+                    if clean.lines().any(|l| {
+                        let t = l.trim();
+                        (t == m || t.ends_with(m)) && !t.contains("printf")
+                    }) {
                         break;
                     }
                 }
@@ -1026,7 +1057,7 @@ async fn run_tmux_cmd_web(st: &WebState, id: &str, cmd: &str, marker: Option<&st
             break;
         }
     }
-    Ok(acc)
+    Ok(strip_ansi_simple(&acc))
 }
 
 async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Response {
@@ -1184,11 +1215,14 @@ async fn api_tmux_capture(
             let mut in_cap = false;
             for line in raw.lines() {
                 let t = line.trim();
-                if t == "__CAP_BEGIN__" {
+                if t.contains("capture-pane") || t.contains("printf") {
+                    continue;
+                }
+                if t == "__CAP_BEGIN__" || t.ends_with("__CAP_BEGIN__") {
                     in_cap = true;
                     continue;
                 }
-                if t == "__CAP_END__" {
+                if t == "__CAP_END__" || t.ends_with("__CAP_END__") {
                     break;
                 }
                 if in_cap {
@@ -1196,7 +1230,8 @@ async fn api_tmux_capture(
                     out.push('\n');
                 }
             }
-            Json(json!({ "target": target, "output": out })).into_response()
+            let trimmed = out.trim_end_matches('\n').to_string();
+            Json(json!({ "target": target, "output": trimmed })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
