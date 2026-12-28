@@ -198,6 +198,16 @@ pub struct SessionHistoryArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TmuxAttachArgs {
+    #[schemars(description = "Parent persistent session_id (SSH/Telnet/Serial)")]
+    pub session_id: String,
+    #[schemars(description = "tmux target to attach as an independent session (e.g. yocto-build:0.0 or mcp:build)")]
+    pub target: String,
+    #[schemars(description = "Optional custom session_id for the promoted TMUX session")]
+    pub custom_session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct TmuxListSessionsArgs {
     #[schemars(description = "Target persistent session_id")]
     pub session_id: String,
@@ -213,6 +223,10 @@ pub struct TmuxNewPaneArgs {
     pub pane_name: String,
     #[schemars(description = "Optional initial command to run in the new pane")]
     pub command: Option<String>,
+    #[schemars(description = "Automatically attach the new tmux window as an independent active session with OutputPump (default: true)")]
+    pub attach: Option<bool>,
+    #[schemars(description = "Optional custom session_id when attach=true")]
+    pub custom_session_id: Option<String>,
     #[schemars(description = "Optional agent identifier")]
     pub agent_id: Option<String>,
 }
@@ -1669,13 +1683,57 @@ impl ConsoleMcpServer {
             .await;
         let output = format_for_ai(&String::from_utf8_lossy(&bytes), None);
 
+        let mut attached_session_id: Option<String> = None;
+        let mut attach_mode: Option<&'static str> = None;
+        if args.attach.unwrap_or(true) {
+            if let Ok((new_id, mode, _)) = self
+                .sessions
+                .attach_tmux_session(&args.session_id, &target, args.custom_session_id)
+                .await
+            {
+                attached_session_id = Some(new_id);
+                attach_mode = Some(mode);
+            }
+        }
+
         ok_json(json!({
             "session_id": args.session_id,
             "tmux_session": tmux_sess,
             "tmux_target": target,
+            "attached_session_id": attached_session_id,
+            "attach_mode": attach_mode,
             "owned_auto_cleanup": true,
             "output": output
         }))
+    }
+
+    #[tool(
+        name = "tmux_attach",
+        description = "Promote a remote tmux window/pane into a first-class independent session (Plan A: dedicated SSH PTY channel; Plan B fallback: virtual capture-pane/send-keys). The returned session_id appears in active sessions and supports session_exec, session_send, session_read, session_wait, watcher_add, and session_close (detaches without killing the remote tmux)."
+    )]
+    pub async fn tmux_attach(
+        &self,
+        Parameters(args): Parameters<TmuxAttachArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let target = match validate_tmux_ident(&args.target, "target") {
+            Ok(v) => v,
+            Err(e) => return err_text(e),
+        };
+        match self
+            .sessions
+            .attach_tmux_session(&args.session_id, &target, args.custom_session_id)
+            .await
+        {
+            Ok((new_id, mode, display_target)) => ok_json(json!({
+                "session_id": new_id,
+                "parent_session_id": args.session_id,
+                "tmux_target": target,
+                "target": display_target,
+                "mode": mode,
+                "status": "connected"
+            })),
+            Err(e) => err_text(e),
+        }
     }
 
     #[tool(

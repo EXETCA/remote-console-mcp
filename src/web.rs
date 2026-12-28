@@ -61,6 +61,7 @@ pub fn web_router(sessions: Arc<SessionManager>, profiles: Arc<ProfileStore>) ->
         .route("/api/sessions/{id}/tmux/capture", get(api_tmux_capture))
         .route("/api/sessions/{id}/tmux/send", post(api_tmux_send))
         .route("/api/sessions/{id}/tmux/kill", post(api_tmux_kill))
+        .route("/api/sessions/{id}/tmux/attach", post(api_tmux_attach))
         .route("/api/archives", get(api_list_archives))
         .route("/api/archives/search", get(api_search_archives))
         .route("/api/archives/{archive_id}", get(api_read_archive))
@@ -1284,6 +1285,39 @@ async fn api_tmux_kill(
     };
     match run_tmux_cmd_web(&st, &id, &cmd, None, 350).await {
         Ok(_) => Json(json!({ "status": "killed", "target": target })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WebTmuxAttachReq {
+    target: String,
+    custom_session_id: Option<String>,
+}
+
+async fn api_tmux_attach(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+    Json(req): Json<WebTmuxAttachReq>,
+) -> Response {
+    let target = match validate_tmux_target_web(&req.target) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    match st
+        .sessions
+        .attach_tmux_session(&id, &target, req.custom_session_id)
+        .await
+    {
+        Ok((new_id, mode, display_target)) => Json(json!({
+            "session_id": new_id,
+            "parent_session_id": id,
+            "tmux_target": target,
+            "target": display_target,
+            "mode": mode,
+            "status": "connected"
+        }))
+        .into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

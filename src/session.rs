@@ -14,6 +14,11 @@ use tokio::sync::{Mutex, Notify, RwLock, broadcast};
 use uuid::Uuid;
 
 use crate::backends::ingest::IngestSession;
+use crate::backends::process::ProcessSession;
+use crate::backends::serial::SerialSession;
+use crate::backends::ssh::{SshConnectParams, SshSession};
+use crate::backends::tcp::RawTcpSession;
+use crate::backends::telnet::TelnetSession;
 
 pub type SessionId = String;
 
@@ -128,6 +133,222 @@ pub trait ConsoleSession: Send + Sync {
     async fn fs_list(&mut self, _path: &str) -> Result<RemoteFsListResponse, String> {
         Err("Remote filesystem browsing is only supported on SSH sessions".to_string())
     }
+
+    async fn open_tmux_attach(
+        &self,
+        _tmux_target: &str,
+    ) -> Result<Box<dyn ConsoleSession>, String> {
+        Err("Direct channel tmux attach is not supported on this backend".to_string())
+    }
+}
+
+pub struct VirtualTmuxSession {
+    parent: Arc<Mutex<Box<dyn ConsoleSession>>>,
+    tmux_target: String,
+    display_target: String,
+    last_lines: Vec<String>,
+    closed: bool,
+}
+
+impl VirtualTmuxSession {
+    pub fn new(
+        parent: Arc<Mutex<Box<dyn ConsoleSession>>>,
+        tmux_target: String,
+        display_target: String,
+    ) -> Self {
+        Self {
+            parent,
+            tmux_target,
+            display_target,
+            last_lines: Vec::new(),
+            closed: false,
+        }
+    }
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if matches!(chars.peek(), Some('[')) {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                } else if matches!(chars.peek(), Some(']')) {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                    }
+                }
+            } else if c != '\r' {
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
+#[async_trait]
+impl ConsoleSession for VirtualTmuxSession {
+    async fn send(&mut self, data: &[u8]) -> Result<(), String> {
+        if self.closed {
+            return Err("Virtual tmux session closed".to_string());
+        }
+        let text = String::from_utf8_lossy(data);
+        let mut cmds = Vec::new();
+        let mut cur = String::new();
+        for ch in text.chars() {
+            if ch == '\x03' {
+                if !cur.is_empty() {
+                    let esc = cur.replace('\'', "'\\''");
+                    cmds.push(format!("tmux send-keys -t {} -l '{}'", self.tmux_target, esc));
+                    cur.clear();
+                }
+                cmds.push(format!("tmux send-keys -t {} C-c", self.tmux_target));
+            } else if ch == '\n' || ch == '\r' {
+                if !cur.is_empty() {
+                    let esc = cur.replace('\'', "'\\''");
+                    cmds.push(format!("tmux send-keys -t {} -l '{}'", self.tmux_target, esc));
+                    cur.clear();
+                }
+                cmds.push(format!("tmux send-keys -t {} C-m", self.tmux_target));
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            let esc = cur.replace('\'', "'\\''");
+            cmds.push(format!("tmux send-keys -t {} -l '{}'", self.tmux_target, esc));
+        }
+        if !cmds.is_empty() {
+            let payload = format!("{}\n", cmds.join("; "));
+            let mut guard = self.parent.lock().await;
+            guard.send(payload.as_bytes()).await?;
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, timeout_ms: u64) -> Result<Vec<u8>, String> {
+        if self.closed {
+            return Ok(Vec::new());
+        }
+        let wait = timeout_ms.clamp(80, 450);
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+
+        let cmd = format!(
+            "printf '__VCAP_B__\\n'; tmux capture-pane -t {} -J -p -S -120 2>/dev/null || true; printf '__VCAP_E__\\n'\n",
+            self.tmux_target
+        );
+        let raw = {
+            let mut guard = self.parent.lock().await;
+            guard.send(cmd.as_bytes()).await?;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
+            let mut acc = String::new();
+            loop {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let step = rem.min(std::time::Duration::from_millis(150)).as_millis() as u64;
+                if let Ok(bytes) = guard.read(step.max(40)).await {
+                    if !bytes.is_empty() {
+                        acc.push_str(&String::from_utf8_lossy(&bytes));
+                        let clean = Self::strip_ansi(&acc);
+                        if clean.lines().any(|l| {
+                            let t = l.trim();
+                            (t == "__VCAP_E__" || t.ends_with("__VCAP_E__")) && !t.contains("printf")
+                        }) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Self::strip_ansi(&acc)
+        };
+
+        let mut lines = Vec::new();
+        let mut in_cap = false;
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.contains("capture-pane") || t.contains("printf") {
+                continue;
+            }
+            if t == "__VCAP_B__" || t.ends_with("__VCAP_B__") {
+                in_cap = true;
+                continue;
+            }
+            if t == "__VCAP_E__" || t.ends_with("__VCAP_E__") {
+                break;
+            }
+            if in_cap {
+                lines.push(line.to_string());
+            }
+        }
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        if lines.is_empty() || lines == self.last_lines {
+            return Ok(Vec::new());
+        }
+
+        // Compute newly added suffix lines compared to last_lines
+        let mut overlap = 0usize;
+        if !self.last_lines.is_empty() {
+            let max_k = self.last_lines.len().min(lines.len());
+            for k in (1..=max_k).rev() {
+                if self.last_lines[self.last_lines.len() - k..] == lines[..k] {
+                    overlap = k;
+                    break;
+                }
+            }
+        }
+        let delta: Vec<String> = if overlap > 0 {
+            lines[overlap..].to_vec()
+        } else {
+            // Find longest common prefix
+            let mut lcp = 0usize;
+            while lcp < self.last_lines.len()
+                && lcp < lines.len()
+                && self.last_lines[lcp] == lines[lcp]
+            {
+                lcp += 1;
+            }
+            lines[lcp..].to_vec()
+        };
+        self.last_lines = lines;
+        if delta.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = delta.join("\n");
+        out.push('\n');
+        Ok(out.into_bytes())
+    }
+
+    async fn close(&mut self) -> Result<(), String> {
+        self.closed = true;
+        Ok(())
+    }
+
+    fn session_type(&self) -> &'static str {
+        "tmux"
+    }
+
+    fn target(&self) -> &str {
+        &self.display_target
+    }
+
+    async fn disconnect_reason(&mut self) -> Option<String> {
+        if self.closed {
+            Some("Detached virtual tmux session".to_string())
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +437,65 @@ pub struct WatcherAlert {
     pub snippet: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReconnectSpec {
+    Ssh {
+        host: String,
+        port: u16,
+        user: String,
+        password: Option<String>,
+        private_key_path: Option<String>,
+        private_key_pem: Option<String>,
+        key_passphrase: Option<String>,
+    },
+    Telnet {
+        host: String,
+        port: u16,
+    },
+    Serial {
+        path: String,
+        baud: u32,
+        data_bits: u8,
+        parity: String,
+        stop_bits: u8,
+        flow_control: String,
+    },
+    Tcp {
+        host: String,
+        port: u16,
+    },
+    Process {
+        command: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+    },
+    Ingest {
+        label: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HotReloadSessionSnapshot {
+    pub session_id: String,
+    pub session_type: String,
+    pub target: String,
+    pub created_at: DateTime<Utc>,
+    pub next_event_id: u64,
+    pub next_archive_seq: u64,
+    pub last_read_event_id: u64,
+    pub events: Vec<SessionEvent>,
+    pub owned_tmux_sessions: Vec<String>,
+    pub reconnect_spec: Option<ReconnectSpec>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HotReloadSnapshot {
+    pub created_at: DateTime<Utc>,
+    pub sessions: Vec<HotReloadSessionSnapshot>,
+    pub watchers: Vec<WatcherRule>,
+}
+
 pub struct SessionEntry {
     pub session: Arc<Mutex<Box<dyn ConsoleSession>>>,
     pub session_type: &'static str,
@@ -225,6 +505,8 @@ pub struct SessionEntry {
     pub next_event_id: AtomicU64,
     pub next_archive_seq: AtomicU64,
     pub tx: broadcast::Sender<SessionEvent>,
+    pub spectator_tx: broadcast::Sender<String>,
+    pub spectator_buf: Mutex<String>,
     pub lock_state: Mutex<Option<SessionLockInfo>>,
     pub busy_state: Mutex<Option<SessionBusyInfo>>,
     pub ingest_sink: Option<(Arc<StdMutex<VecDeque<u8>>>, Arc<Notify>)>,
@@ -237,6 +519,7 @@ pub struct SessionEntry {
     pub out_tail: Mutex<String>,
     pub active_waiters: AtomicUsize,
     pub owned_tmux_sessions: Mutex<std::collections::HashSet<String>>,
+    pub reconnect_spec: Mutex<Option<ReconnectSpec>>,
 }
 
 pub struct HistoryBuffer {
@@ -358,6 +641,7 @@ impl SessionManager {
         let session_type = session.session_type();
         let target = session.target().to_string();
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (spectator_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let entry = Arc::new(SessionEntry {
             session: Arc::new(Mutex::new(session)),
             session_type,
@@ -367,6 +651,8 @@ impl SessionManager {
             next_event_id: AtomicU64::new(1),
             next_archive_seq: AtomicU64::new(1),
             tx,
+            spectator_tx,
+            spectator_buf: Mutex::new(String::new()),
             lock_state: Mutex::new(None),
             busy_state: Mutex::new(None),
             ingest_sink: None,
@@ -378,6 +664,7 @@ impl SessionManager {
             out_tail: Mutex::new(String::new()),
             active_waiters: AtomicUsize::new(0),
             owned_tmux_sessions: Mutex::new(std::collections::HashSet::new()),
+            reconnect_spec: Mutex::new(None),
         });
         self.sessions.write().await.insert(id.clone(), entry);
         if self.output_pump_mode == OutputPumpMode::On {
@@ -385,9 +672,20 @@ impl SessionManager {
         }
     }
 
+    pub async fn set_reconnect_spec(&self, session_id: &str, spec: ReconnectSpec) {
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(session_id).cloned()
+        };
+        if let Some(entry) = entry {
+            *entry.reconnect_spec.lock().await = Some(spec);
+        }
+    }
+
     pub async fn create_ingest_session(&self, id: SessionId, source_label: String) {
         let (sess, rx_buf, rx_notify) = IngestSession::new(source_label.clone());
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (spectator_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let entry = Arc::new(SessionEntry {
             session: Arc::new(Mutex::new(Box::new(sess))),
             session_type: "ingest",
@@ -397,6 +695,8 @@ impl SessionManager {
             next_event_id: AtomicU64::new(1),
             next_archive_seq: AtomicU64::new(1),
             tx,
+            spectator_tx,
+            spectator_buf: Mutex::new(String::new()),
             lock_state: Mutex::new(None),
             busy_state: Mutex::new(None),
             ingest_sink: Some((rx_buf, rx_notify)),
@@ -408,6 +708,9 @@ impl SessionManager {
             out_tail: Mutex::new(String::new()),
             active_waiters: AtomicUsize::new(0),
             owned_tmux_sessions: Mutex::new(std::collections::HashSet::new()),
+            reconnect_spec: Mutex::new(Some(ReconnectSpec::Ingest {
+                label: source_label.clone(),
+            })),
         });
         self.sessions.write().await.insert(id.clone(), entry);
         self.record_event(
@@ -665,12 +968,17 @@ impl SessionManager {
             return;
         };
 
+        let raw_input = content.into();
+        if direction == "out" && kind != "pump" && !raw_input.is_empty() {
+            self.push_spectator_chunk(session_id, &raw_input).await;
+        }
+
         // Compact/deduplicate noisy terminal output (progress bars, \r overwrites, duplicate lines)
         // before storing in memory and disk archives.
         let mut content_str: String = if direction == "out" {
-            compact_console_output(&content.into())
+            compact_console_output(&raw_input)
         } else {
-            content.into()
+            raw_input
         };
         if content_str.len() > MAX_EVENT_CONTENT_BYTES {
             let mut end = MAX_EVENT_CONTENT_BYTES;
@@ -723,9 +1031,52 @@ impl SessionManager {
 
         let to_archive: Option<(Vec<SessionEvent>, u64)> = {
             let mut hist = entry.history.lock().await;
-            let sz = HistoryBuffer::event_mem_bytes(&event);
-            hist.total_bytes += sz;
-            hist.events.push_back(event.clone());
+            let merged_into_prev = if actor == "system"
+                && direction == "out"
+                && kind == "pump"
+                && event.raw_hex.is_none()
+            {
+                if let Some(prev) = hist.events.back_mut() {
+                    if prev.actor == "system"
+                        && prev.direction == "out"
+                        && prev.kind == "pump"
+                        && prev.raw_hex.is_none()
+                        && (event.timestamp - prev.timestamp).num_milliseconds() < 2000
+                        && prev.content.len() + event.content.len() <= MAX_EVENT_CONTENT_BYTES
+                    {
+                        let old_sz = HistoryBuffer::event_mem_bytes(prev);
+                        let prev_tail = prev.content.lines().last().unwrap_or("");
+                        let next_head = event.content.lines().next().unwrap_or("");
+                        let combined = if parse_spinner_summary(prev_tail).is_some()
+                            || is_spinner_token(prev_tail)
+                            || parse_spinner_summary(next_head).is_some()
+                            || is_spinner_token(next_head)
+                        {
+                            format!("{}\n{}", prev.content, event.content)
+                        } else {
+                            format!("{}{}", prev.content, event.content)
+                        };
+                        prev.content = compact_console_output(&combined);
+                        prev.id = event.id;
+                        prev.timestamp = event.timestamp;
+                        prev.byte_len += event.byte_len;
+                        let new_sz = HistoryBuffer::event_mem_bytes(prev);
+                        hist.total_bytes = hist.total_bytes.saturating_sub(old_sz) + new_sz;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !merged_into_prev {
+                let sz = HistoryBuffer::event_mem_bytes(&event);
+                hist.total_bytes += sz;
+                hist.events.push_back(event.clone());
+            }
 
             if hist.events.len() > MAX_HISTORY_EVENTS || hist.total_bytes > MAX_HISTORY_BYTES {
                 // Keep at least the newest 10 events in memory; roll out up to ~20 MiB / 20k oldest events
@@ -806,6 +1157,51 @@ impl SessionManager {
             return output.to_string();
         }
         strip_echoed_command(output, &cmd).to_string()
+    }
+
+    pub async fn push_spectator_chunk(&self, session_id: &str, raw_text: &str) {
+        if raw_text.is_empty() {
+            return;
+        }
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(session_id).cloned()
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        {
+            const SPECTATOR_BUF_MAX: usize = 32 * 1024;
+            let mut buf = entry.spectator_buf.lock().await;
+            buf.push_str(raw_text);
+            if buf.len() > SPECTATOR_BUF_MAX {
+                let mut start = buf.len() - SPECTATOR_BUF_MAX;
+                while start < buf.len() && !buf.is_char_boundary(start) {
+                    start += 1;
+                }
+                buf.drain(..start);
+            }
+        }
+        let _ = entry.spectator_tx.send(raw_text.to_string());
+    }
+
+    pub async fn subscribe_spectator(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<(String, broadcast::Receiver<String>), String> {
+        if self.output_pump_mode != OutputPumpMode::Off {
+            self.ensure_output_pump(session_id).await;
+        }
+        let entry = {
+            let guard = self.sessions.read().await;
+            guard.get(session_id).cloned()
+        };
+        let Some(entry) = entry else {
+            return Err(format!("Unknown session_id: '{}'", session_id));
+        };
+        let rx = entry.spectator_tx.subscribe();
+        let snapshot = entry.spectator_buf.lock().await.clone();
+        Ok((snapshot, rx))
     }
 
     pub async fn subscribe(
@@ -960,14 +1356,15 @@ impl SessionManager {
             match read_res {
                 Ok(bytes) if !bytes.is_empty() => {
                     coalesced.extend_from_slice(&bytes);
-                    let has_nl = coalesced.contains(&b'\n') || coalesced.contains(&b'\r');
+                    let has_nl = coalesced.contains(&b'\n');
                     let elapsed = last_flush.elapsed().as_millis();
-                    // Flush immediately on newline/small interactive output, or when coalesced buffer
-                    // reaches 4 KiB / 50ms during continuous high-rate output.
-                    if has_nl || coalesced.len() <= 256 || coalesced.len() >= 4096 || elapsed >= 50
+                    // Flush immediately on newline, or when coalesced buffer reaches 4 KiB / 120ms.
+                    // Avoid flushing on bare \r or tiny chunks so spinners/progress bars coalesce.
+                    if has_nl || coalesced.len() >= 4096 || elapsed >= 120
                     {
                         let chunk = std::mem::take(&mut coalesced);
                         let text = String::from_utf8_lossy(&chunk).into_owned();
+                        self.push_spectator_chunk(&session_id, &text).await;
                         self.record_event_raw(
                             &session_id,
                             "system",
@@ -985,6 +1382,7 @@ impl SessionManager {
                     if !coalesced.is_empty() {
                         let chunk = std::mem::take(&mut coalesced);
                         let text = String::from_utf8_lossy(&chunk).into_owned();
+                        self.push_spectator_chunk(&session_id, &text).await;
                         self.record_event_raw(
                             &session_id,
                             "system",
@@ -1002,6 +1400,7 @@ impl SessionManager {
                     if !coalesced.is_empty() {
                         let chunk = std::mem::take(&mut coalesced);
                         let text = String::from_utf8_lossy(&chunk).into_owned();
+                        self.push_spectator_chunk(&session_id, &text).await;
                         self.record_event_raw(
                             &session_id,
                             "system",
@@ -1092,6 +1491,44 @@ impl SessionManager {
         }
 
         Err(format!("Unknown session_id: '{}'", session_id))
+    }
+
+    pub async fn attach_tmux_session(
+        self: &Arc<Self>,
+        parent_session_id: &str,
+        tmux_target: &str,
+        custom_id: Option<String>,
+    ) -> Result<(SessionId, &'static str, String), String> {
+        let parent_arc = self.get(parent_session_id).await?;
+        let (plan_a_res, parent_target) = {
+            let guard = parent_arc.lock().await;
+            let pt = guard.target().to_string();
+            let res = guard.open_tmux_attach(tmux_target).await;
+            (res, pt)
+        };
+
+        let (backend, mode): (Box<dyn ConsoleSession>, &'static str) = match plan_a_res {
+            Ok(sess) => (sess, "ssh-channel"),
+            Err(_) => {
+                let display = format!("{} · {}", parent_target, tmux_target);
+                (
+                    Box::new(VirtualTmuxSession::new(
+                        Arc::clone(&parent_arc),
+                        tmux_target.to_string(),
+                        display,
+                    )),
+                    "virtual-capture",
+                )
+            }
+        };
+
+        let display_target = backend.target().to_string();
+        let new_id = match custom_id {
+            Some(c) if !c.trim().is_empty() => c.trim().to_string(),
+            _ => format!("tmux-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        };
+        self.insert(new_id.clone(), backend).await;
+        Ok((new_id, mode, display_target))
     }
 
     pub async fn track_tmux_session(&self, session_id: &str, tmux_sess: &str) {
@@ -1511,6 +1948,282 @@ impl SessionManager {
             }
         }
         archived_count
+    }
+
+    /// Exports active sessions (history, metadata, reconnect parameters) and watchers to a JSON
+    /// snapshot file, then closes underlying transports so the new hot-reloaded worker can
+    /// seamlessly re-open ports/connections with the same session IDs.
+    pub async fn export_hot_reload_snapshot_and_close(
+        &self,
+        snapshot_path: &std::path::Path,
+    ) -> Result<usize, String> {
+        let entries: Vec<(String, Arc<SessionEntry>)> = {
+            let mut guard = self.sessions.write().await;
+            guard.drain().collect()
+        };
+
+        let mut session_snapshots = Vec::with_capacity(entries.len());
+        for (id, entry) in entries {
+            entry.pump_active.store(false, Ordering::SeqCst);
+            entry.pump_shutdown.notify_waiters();
+            if let Some(handle) = entry.pump_handle.lock().await.take() {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), handle).await;
+            }
+
+            let events: Vec<SessionEvent> = {
+                let hist = entry.history.lock().await;
+                hist.events.iter().cloned().collect()
+            };
+            let owned_tmux: Vec<String> = {
+                let guard = entry.owned_tmux_sessions.lock().await;
+                guard.iter().cloned().collect()
+            };
+            let reconnect_spec = entry.reconnect_spec.lock().await.clone();
+
+            {
+                let mut sess = entry.session.lock().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), sess.close())
+                    .await;
+            }
+
+            session_snapshots.push(HotReloadSessionSnapshot {
+                session_id: id,
+                session_type: entry.session_type.to_string(),
+                target: entry.target.clone(),
+                created_at: entry.created_at,
+                next_event_id: entry.next_event_id.load(Ordering::Relaxed),
+                next_archive_seq: entry.next_archive_seq.load(Ordering::Relaxed),
+                last_read_event_id: entry.last_read_event_id.load(Ordering::Relaxed),
+                events,
+                owned_tmux_sessions: owned_tmux,
+                reconnect_spec,
+            });
+        }
+
+        let watchers = self.watchers.read().await.clone();
+        let count = session_snapshots.len();
+        let snapshot = HotReloadSnapshot {
+            created_at: Utc::now(),
+            sessions: session_snapshots,
+            watchers,
+        };
+
+        if let Some(parent) = snapshot_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp_path = snapshot_path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec(&snapshot)
+            .map_err(|e| format!("Failed to serialize hot-reload snapshot: {}", e))?;
+        std::fs::write(&tmp_path, bytes)
+            .map_err(|e| format!("Failed to write hot-reload snapshot: {}", e))?;
+        std::fs::rename(&tmp_path, snapshot_path)
+            .map_err(|e| format!("Failed to finalize hot-reload snapshot: {}", e))?;
+
+        Ok(count)
+    }
+
+    /// Restores active sessions and watchers from a hot-reload snapshot file (immediately deleting
+    /// the file afterwards) and reconnects each session concurrently under its original session_id.
+    pub async fn restore_from_hot_reload_snapshot(
+        self: &Arc<Self>,
+        snapshot_path: &std::path::Path,
+    ) -> Result<usize, String> {
+        if !snapshot_path.exists() {
+            return Ok(0);
+        }
+        let raw = std::fs::read(snapshot_path)
+            .map_err(|e| format!("Failed to read hot-reload snapshot: {}", e))?;
+        let _ = std::fs::remove_file(snapshot_path);
+
+        let snapshot: HotReloadSnapshot = serde_json::from_slice(&raw)
+            .map_err(|e| format!("Failed to parse hot-reload snapshot: {}", e))?;
+
+        {
+            let mut watchers = self.watchers.write().await;
+            for mut w in snapshot.watchers {
+                if w.is_regex {
+                    w.compiled_regex = regex::Regex::new(&w.pattern).ok();
+                }
+                watchers.push(w);
+            }
+        }
+
+        let mut handles = Vec::with_capacity(snapshot.sessions.len());
+        for snap in snapshot.sessions {
+            let mgr = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                mgr.restore_single_session(snap).await
+            }));
+        }
+
+        let mut restored = 0usize;
+        for h in handles {
+            if let Ok(true) = h.await {
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    }
+
+    async fn restore_single_session(
+        self: &Arc<Self>,
+        snap: HotReloadSessionSnapshot,
+    ) -> bool {
+        let connect_fut = async {
+            match &snap.reconnect_spec {
+                Some(ReconnectSpec::Ingest { label }) => {
+                    let (sess, rx_buf, rx_notify) = IngestSession::new(label.clone());
+                    Ok((Box::new(sess) as Box<dyn ConsoleSession>, Some((rx_buf, rx_notify))))
+                }
+                Some(ReconnectSpec::Ssh {
+                    host,
+                    port,
+                    user,
+                    password,
+                    private_key_path,
+                    private_key_pem,
+                    key_passphrase,
+                }) => {
+                    let sess = SshSession::connect(SshConnectParams {
+                        host: host.clone(),
+                        port: *port,
+                        user: user.clone(),
+                        password: password.clone(),
+                        private_key_path: private_key_path.clone(),
+                        private_key_pem: private_key_pem.clone(),
+                        key_passphrase: key_passphrase.clone(),
+                    })
+                    .await?;
+                    Ok((Box::new(sess) as Box<dyn ConsoleSession>, None))
+                }
+                Some(ReconnectSpec::Telnet { host, port }) => {
+                    let sess = TelnetSession::connect(host.clone(), *port).await?;
+                    Ok((Box::new(sess) as Box<dyn ConsoleSession>, None))
+                }
+                Some(ReconnectSpec::Serial {
+                    path,
+                    baud,
+                    data_bits,
+                    parity,
+                    stop_bits,
+                    flow_control,
+                }) => {
+                    let sess = SerialSession::connect(
+                        path.clone(),
+                        *baud,
+                        *data_bits,
+                        parity,
+                        *stop_bits,
+                        flow_control,
+                    )?;
+                    Ok((Box::new(sess) as Box<dyn ConsoleSession>, None))
+                }
+                Some(ReconnectSpec::Tcp { host, port }) => {
+                    let sess = RawTcpSession::connect(host.clone(), *port).await?;
+                    Ok((Box::new(sess) as Box<dyn ConsoleSession>, None))
+                }
+                Some(ReconnectSpec::Process { command, args, cwd }) => {
+                    let sess =
+                        ProcessSession::connect(command.clone(), args.clone(), cwd.clone())?;
+                    Ok((Box::new(sess) as Box<dyn ConsoleSession>, None))
+                }
+                None => Err("No reconnect spec recorded".to_string()),
+            }
+        };
+
+        let res: Result<(Box<dyn ConsoleSession>, Option<(Arc<StdMutex<VecDeque<u8>>>, Arc<Notify>)>), String> =
+            match tokio::time::timeout(std::time::Duration::from_secs(4), connect_fut).await {
+                Ok(r) => r,
+                Err(_) => Err("Reconnect timed out after 4s".to_string()),
+            };
+
+        match res {
+            Ok((session, ingest_sink)) => {
+                let session_type = session.session_type();
+                let target = session.target().to_string();
+                let mut hist = HistoryBuffer::new();
+                for ev in snap.events {
+                    hist.total_bytes += HistoryBuffer::event_mem_bytes(&ev);
+                    hist.events.push_back(ev);
+                }
+                let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+                let (spectator_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+                let is_ingest = ingest_sink.is_some();
+                let entry = Arc::new(SessionEntry {
+                    session: Arc::new(Mutex::new(session)),
+                    session_type,
+                    target,
+                    created_at: snap.created_at,
+                    history: Mutex::new(hist),
+                    next_event_id: AtomicU64::new(snap.next_event_id.max(1)),
+                    next_archive_seq: AtomicU64::new(snap.next_archive_seq.max(1)),
+                    tx,
+                    spectator_tx,
+                    spectator_buf: Mutex::new(String::new()),
+                    lock_state: Mutex::new(None),
+                    busy_state: Mutex::new(None),
+                    ingest_sink,
+                    disconnect_logged: AtomicBool::new(false),
+                    pump_active: AtomicBool::new(false),
+                    pump_shutdown: Arc::new(Notify::new()),
+                    pump_handle: Mutex::new(None),
+                    last_read_event_id: AtomicU64::new(snap.last_read_event_id),
+                    out_tail: Mutex::new(String::new()),
+                    active_waiters: AtomicUsize::new(0),
+                    owned_tmux_sessions: Mutex::new(
+                        snap.owned_tmux_sessions.into_iter().collect(),
+                    ),
+                    reconnect_spec: Mutex::new(snap.reconnect_spec),
+                });
+                self.sessions
+                    .write()
+                    .await
+                    .insert(snap.session_id.clone(), entry);
+                if !is_ingest && self.output_pump_mode != OutputPumpMode::Off {
+                    self.ensure_output_pump(&snap.session_id).await;
+                }
+                self.record_event(
+                    &snap.session_id,
+                    "system",
+                    "info",
+                    "hot_reload",
+                    "热升级完成，已继承历史记录并自动重连",
+                    0,
+                )
+                .await;
+                true
+            }
+            Err(e) => {
+                // Keep history accessible in closed_sessions even if reconnect failed.
+                let mut closed = self.closed_sessions.write().await;
+                let mut events = snap.events;
+                if events.len() > MAX_CLOSED_EVENTS {
+                    events = events.split_off(events.len() - MAX_CLOSED_EVENTS);
+                }
+                let stype: &'static str = match snap.session_type.as_str() {
+                    "ssh" => "ssh",
+                    "telnet" => "telnet",
+                    "serial" => "serial",
+                    "tcp" => "tcp",
+                    "process" => "process",
+                    "ingest" => "ingest",
+                    _ => "unknown",
+                };
+                closed.push_back(ArchivedSession {
+                    session_id: snap.session_id,
+                    session_type: stype,
+                    target: snap.target,
+                    created_at: snap.created_at,
+                    closed_at: Utc::now(),
+                    events,
+                });
+                while closed.len() > MAX_CLOSED_SESSIONS {
+                    closed.pop_front();
+                }
+                let _ = e;
+                false
+            }
+        }
     }
 
     pub async fn list_archives(&self, session_id_filter: Option<&str>) -> Vec<ArchiveMetadata> {
@@ -2387,7 +3100,27 @@ fn progress_skeleton(line: &str) -> String {
     skel
 }
 
-/// Collapses `\r`-overwritten progress bars, consecutive progress-indicator lines,
+fn is_spinner_token(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.chars().count() > 3 {
+        return false;
+    }
+    t.chars().all(|c| {
+        matches!(
+            c,
+            '/' | '-' | '\\' | '|' | '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵'
+        ) || ('\u{2800}'..='\u{28FF}').contains(&c)
+    })
+}
+
+fn parse_spinner_summary(s: &str) -> Option<usize> {
+    let t = s.trim();
+    t.strip_prefix("[spinner ×")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|num| num.parse::<usize>().ok())
+}
+
+/// Collapses `\r`-overwritten progress bars, spinner frames, consecutive progress-indicator lines,
 /// consecutive identical lines `(×N)`, and excessive blank lines to save RAM and AI tokens.
 pub fn compact_console_output(input: &str) -> String {
     if input.is_empty() {
@@ -2398,14 +3131,16 @@ pub fn compact_console_output(input: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
 
     for raw_line in normalized.split('\n') {
-        if raw_line.contains('\r') {
+        if raw_line.contains('\r') || raw_line.contains('\x08') {
             let parts: Vec<&str> = raw_line
-                .split('\r')
+                .split(|c| c == '\r' || c == '\x08')
                 .map(|s| s.trim_end())
                 .filter(|s| !s.is_empty())
                 .collect();
             if parts.is_empty() {
                 lines.push(String::new());
+            } else if parts.len() >= 2 && parts.iter().all(|p| is_spinner_token(p)) {
+                lines.push(format!("[spinner ×{}]", parts.len()));
             } else if parts.len() >= 2 && parts.iter().any(|p| looks_like_progress_line(p)) {
                 let last = parts.last().unwrap();
                 if parts.len() > 2 {
@@ -2423,7 +3158,7 @@ pub fn compact_console_output(input: &str) -> String {
         }
     }
 
-    // Pass 2: collapse consecutive progress lines with same skeleton & consecutive identical lines
+    // Pass 2: collapse consecutive spinner frames, progress lines with same skeleton & identical lines
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut blank_run = 0usize;
@@ -2439,6 +3174,37 @@ pub fn compact_console_output(input: &str) -> String {
             continue;
         }
         blank_run = 0;
+
+        if is_spinner_token(cur) || parse_spinner_summary(cur).is_some() {
+            let mut total_frames = parse_spinner_summary(cur).unwrap_or(1);
+            let mut j = i + 1;
+            while j < lines.len() {
+                if let Some(n) = parse_spinner_summary(&lines[j]) {
+                    total_frames += n;
+                    j += 1;
+                } else if is_spinner_token(&lines[j]) {
+                    total_frames += 1;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let prev_frames = out_lines
+                .last()
+                .and_then(|s| parse_spinner_summary(s))
+                .unwrap_or(0);
+            if prev_frames > 0 {
+                out_lines.pop();
+                out_lines.push(format!("[spinner ×{}]", prev_frames + total_frames));
+                i = j;
+                continue;
+            }
+            if j - i >= 2 || parse_spinner_summary(cur).is_some() {
+                out_lines.push(format!("[spinner ×{}]", total_frames));
+                i = j;
+                continue;
+            }
+        }
 
         // Check consecutive identical lines
         let mut dup_end = i + 1;
@@ -3282,5 +4048,94 @@ mod tests {
             0
         );
         let _ = mgr.remove_and_close("s-cancel").await;
+    }
+
+    #[test]
+    fn compact_console_output_collapses_spinner_frames() {
+        assert_eq!(
+            super::compact_console_output("/\r-\r\\\r|\r"),
+            "[spinner ×4]"
+        );
+        assert_eq!(
+            super::compact_console_output("/\x08-\x08\\\x08|"),
+            "[spinner ×4]"
+        );
+        assert_eq!(
+            super::compact_console_output("Building...\n/\n-\n\\\n|\nDone!\n"),
+            "Building...\n[spinner ×4]\nDone!\n"
+        );
+        // Single isolated dash in normal text should not be rewritten
+        assert_eq!(super::compact_console_output("a\n-\nb"), "a\n-\nb");
+    }
+
+    #[tokio::test]
+    async fn pump_events_coalesce_consecutive_spinners() {
+        let mgr = super::SessionManager::new();
+        let (mock, _rx, _sent) = MockConsoleSession::new();
+        mgr.insert("s-spin".into(), Box::new(mock)).await;
+
+        mgr.record_event_raw("s-spin", "system", "out", "pump", "/", 1, None)
+            .await;
+        mgr.record_event_raw("s-spin", "system", "out", "pump", "-", 1, None)
+            .await;
+        mgr.record_event_raw("s-spin", "system", "out", "pump", "\\", 1, None)
+            .await;
+        mgr.record_event_raw("s-spin", "system", "out", "pump", "|", 1, None)
+            .await;
+
+        let hist = mgr.get_history("s-spin").await.unwrap();
+        assert_eq!(hist.events.len(), 1);
+        assert_eq!(hist.events[0].content, "[spinner ×4]");
+        assert_eq!(hist.events[0].byte_len, 4);
+
+        // An inbound command breaks coalescing
+        mgr.record_event_raw("s-spin", "ai", "in", "exec", "ls\n", 3, None)
+            .await;
+        mgr.record_event_raw("s-spin", "system", "out", "pump", "ok\n", 3, None)
+            .await;
+
+        let hist2 = mgr.get_history("s-spin").await.unwrap();
+        assert_eq!(hist2.events.len(), 3);
+        let _ = mgr.remove_and_close("s-spin").await;
+    }
+
+    #[tokio::test]
+    async fn hot_reload_snapshot_exports_and_restores_session() {
+        let mgr1 = super::SessionManager::new();
+        mgr1.create_ingest_session("s-hot".into(), "uart-log".into())
+            .await;
+        mgr1.push_ingest_data("s-hot", b"booting...\n", None, false)
+            .await
+            .unwrap();
+
+        let snap_path = std::env::temp_dir().join(format!(
+            "rcm_hot_test_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let exported = mgr1
+            .export_hot_reload_snapshot_and_close(&snap_path)
+            .await
+            .unwrap();
+        assert_eq!(exported, 1);
+        assert!(snap_path.exists());
+
+        let mgr2 = super::SessionManager::new();
+        let restored = mgr2
+            .restore_from_hot_reload_snapshot(&snap_path)
+            .await
+            .unwrap();
+        assert_eq!(restored, 1);
+        assert!(!snap_path.exists());
+
+        let hist = mgr2.get_history("s-hot").await.unwrap();
+        assert!(hist
+            .events
+            .iter()
+            .any(|e| e.content.contains("booting...")));
+        assert!(hist
+            .events
+            .iter()
+            .any(|e| e.kind == "hot_reload"));
+        let _ = mgr2.remove_and_close("s-hot").await;
     }
 }

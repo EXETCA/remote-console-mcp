@@ -51,6 +51,8 @@ struct SharedState {
 
 pub struct SshSession {
     target: String,
+    session_type_label: &'static str,
+    disconnect_on_close: bool,
     handle: Arc<client::Handle<SshClientHandler>>,
     input_tx: mpsc::Sender<Vec<u8>>,
     shared: Arc<Mutex<SharedState>>,
@@ -269,13 +271,17 @@ impl SshSession {
         let notify_bg = notify.clone();
         let target_bg = target.clone();
 
+        let disconnect_on_close = true;
         tokio::spawn(async move {
             let reason: String;
             loop {
                 tokio::select! {
                     _ = &mut close_rx => {
                         let _ = channel.eof().await;
-                        let _ = handle_bg.disconnect(Disconnect::ByApplication, "", "en").await;
+                        let _ = channel.close().await;
+                        if disconnect_on_close {
+                            let _ = handle_bg.disconnect(Disconnect::ByApplication, "", "en").await;
+                        }
                         reason = "Closed by client".to_string();
                         break;
                     }
@@ -335,6 +341,8 @@ impl SshSession {
 
         Ok(Self {
             target,
+            session_type_label: "ssh",
+            disconnect_on_close: true,
             handle,
             input_tx,
             shared,
@@ -457,11 +465,166 @@ impl ConsoleSession for SshSession {
     }
 
     fn session_type(&self) -> &'static str {
-        "ssh"
+        self.session_type_label
     }
 
     fn target(&self) -> &str {
         &self.target
+    }
+
+    async fn open_tmux_attach(
+        &self,
+        tmux_target: &str,
+    ) -> Result<Box<dyn ConsoleSession>, String> {
+        let trimmed = tmux_target.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '%'))
+        {
+            return Err("Invalid tmux target".to_string());
+        }
+
+        let (base_sess, win_part) = match trimmed.split_once(':') {
+            Some((s, w)) => (s, Some(w)),
+            None => (trimmed, None),
+        };
+        let win_idx = win_part.map(|w| w.split('.').next().unwrap_or(w));
+        let view_sess = format!("_mcp_v_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+
+        let mut script = format!(
+            "tmux new-session -d -t '{b}' -s '{v}' 2>/dev/null || true; ",
+            b = base_sess,
+            v = view_sess
+        );
+        if let Some(wi) = win_idx {
+            script.push_str(&format!(
+                "tmux select-window -t '{v}:{wi}' 2>/dev/null || true; ",
+                v = view_sess,
+                wi = wi
+            ));
+        }
+        if let Some(wp) = win_part {
+            if wp.contains('.') {
+                script.push_str(&format!(
+                    "tmux select-pane -t '{v}:{wp}' 2>/dev/null || true; ",
+                    v = view_sess,
+                    wp = wp
+                ));
+            }
+        }
+        script.push_str(&format!(
+            "if tmux has-session -t '{v}' 2>/dev/null; then tmux attach-session -t '{v}'; tmux kill-session -t '{v}' 2>/dev/null || true; else tmux attach-session -t '{b}'; fi",
+            v = view_sess,
+            b = base_sess
+        ));
+
+        let mut channel = self
+            .handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("Failed to open SSH tmux channel: {}", e))?;
+
+        channel
+            .request_pty(false, "xterm-256color", 120, 40, 0, 0, &[])
+            .await
+            .map_err(|e| format!("Failed to request PTY for tmux: {}", e))?;
+
+        channel
+            .exec(true, script)
+            .await
+            .map_err(|e| format!("Failed to exec tmux attach: {}", e))?;
+
+        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (close_tx, mut close_rx) = oneshot::channel::<()>();
+        let shared = Arc::new(Mutex::new(SharedState {
+            buf: VecDeque::with_capacity(8192),
+            last_write: None,
+            closed_reason: None,
+        }));
+        let notify = Arc::new(Notify::new());
+
+        let shared_bg = shared.clone();
+        let notify_bg = notify.clone();
+        let display_target = format!("{} · {}", self.target, trimmed);
+        let target_bg = display_target.clone();
+
+        tokio::spawn(async move {
+            let reason: String;
+            loop {
+                tokio::select! {
+                    _ = &mut close_rx => {
+                        let _ = channel.data(&b"\x02d"[..]).await;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let _ = channel.eof().await;
+                        let _ = channel.close().await;
+                        reason = "Detached tmux channel".to_string();
+                        break;
+                    }
+                    maybe_in = input_rx.recv() => {
+                        match maybe_in {
+                            Some(bytes) => {
+                                if let Err(e) = channel.data(&bytes[..]).await {
+                                    reason = format!("SSH tmux write error: {}", e);
+                                    break;
+                                }
+                            }
+                            None => {
+                                reason = "Input channel closed".to_string();
+                                break;
+                            }
+                        }
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(ChannelMsg::Data { data }) => {
+                                let mut st = shared_bg.lock().await;
+                                st.buf.extend(&*data);
+                                if st.buf.len() > MAX_BUF {
+                                    let excess = st.buf.len() - MAX_BUF;
+                                    st.buf.drain(..excess);
+                                }
+                                st.last_write = Some(Instant::now());
+                                drop(st);
+                                notify_bg.notify_waiters();
+                            }
+                            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                let mut st = shared_bg.lock().await;
+                                st.buf.extend(&*data);
+                                if st.buf.len() > MAX_BUF {
+                                    let excess = st.buf.len() - MAX_BUF;
+                                    st.buf.drain(..excess);
+                                }
+                                st.last_write = Some(Instant::now());
+                                drop(st);
+                                notify_bg.notify_waiters();
+                            }
+                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                                reason = "Remote tmux channel closed".to_string();
+                                break;
+                            }
+                            Some(other) => {
+                                debug!(?other, target = %target_bg, "SSH tmux channel event");
+                            }
+                        }
+                    }
+                }
+            }
+            shared_bg.lock().await.closed_reason = Some(reason);
+            notify_bg.notify_waiters();
+        });
+
+        Ok(Box::new(Self {
+            target: display_target,
+            session_type_label: "tmux",
+            disconnect_on_close: false,
+            handle: self.handle.clone(),
+            input_tx,
+            shared,
+            notify,
+            close_tx: Some(close_tx),
+            remote_os: self.remote_os,
+        }))
     }
 
     async fn upload_file(&mut self, remote_path: &str, data: &[u8]) -> Result<usize, String> {

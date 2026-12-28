@@ -121,6 +121,7 @@
     .badge-telnet { background: rgba(210,153,34,0.18); color: #e3b341; }
     .badge-serial { background: rgba(63,185,80,0.18); color: #56d364; }
     .badge-tcp { background: rgba(163,113,247,0.18); color: #d2a8ff; }
+    .badge-tmux { background: rgba(57,211,83,0.18); color: #3fb950; }
     .badge-process { background: rgba(247,129,102,0.18); color: #ffa657; }
     .badge-ingest { background: rgba(56,189,248,0.18); color: #7dd3fc; }
     .badge-closed { background: rgba(139,148,158,0.18); color: var(--text-muted); }
@@ -1925,6 +1926,7 @@
             <strong style="font-family:var(--mono);font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.target)} · ${escapeHtml(item.name)}</strong>
             <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
               ${statusBadge}${ownedBadge}
+              <button class="primary tmux-attach-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;" title="将此 TMUX 窗口挂载为左侧活动会话，供 AI 与人工独立操作">挂载会话</button>
               <button class="danger tmux-kill-win-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;">关闭</button>
             </div>
           </div>
@@ -1937,6 +1939,31 @@
 
       el.tmuxList.querySelectorAll('.tmux-win-item').forEach(node => {
         node.addEventListener('click', () => selectTmuxWindow(node.dataset.target));
+      });
+      el.tmuxList.querySelectorAll('.tmux-attach-card-btn').forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const tgt = btn.dataset.target;
+          btn.disabled = true;
+          try {
+            const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/tmux/attach`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ target: tgt }),
+            });
+            const data = await res.json();
+            if (res.ok && data.session_id) {
+              el.tmuxModal.style.display = 'none';
+              stopTmuxAutoCap();
+              await fetchSessions();
+              await selectSession(data.session_id, 'active');
+            } else {
+              alert(data.error || '挂载独立 TMUX 会话失败');
+            }
+          } finally {
+            btn.disabled = false;
+          }
+        });
       });
       el.tmuxList.querySelectorAll('.tmux-kill-win-card-btn').forEach(btn => {
         btn.addEventListener('click', async (e) => {
