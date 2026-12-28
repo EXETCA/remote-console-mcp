@@ -297,6 +297,15 @@ impl ConsoleSession for VirtualTmuxSession {
                 break;
             }
             if in_cap {
+                if t.starts_with("__TS__|")
+                    || t.starts_with("__TP__|")
+                    || t.starts_with("__TMUX_AVAIL__|")
+                    || t == "__TMUX_DONE__"
+                    || t.contains("tmux ls -F \"__TS__")
+                    || t.contains("tmux list-panes -a -F \"__TP__")
+                {
+                    continue;
+                }
                 lines.push(line.to_string());
             }
         }
