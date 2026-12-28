@@ -17,7 +17,9 @@ use crate::backends::tcp::RawTcpSession;
 use crate::backends::telnet::TelnetSession;
 use crate::backends::xmodem::{SerialTransferProtocol, send_file_serial};
 use crate::profiles::{DeviceProfile, ProfileStore};
-use crate::session::{ConsoleSession, SessionManager, format_for_ai, strip_echoed_command};
+use crate::session::{
+    ConsoleSession, ReconnectSpec, SessionManager, format_for_ai, strip_echoed_command,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SshConnectArgs {
@@ -502,99 +504,136 @@ pub(crate) async fn connect_from_profile(
 ) -> Result<serde_json::Value, String> {
     let session_id = sessions.allocate_id(session_name).await?;
     let stype = profile.session_type.to_lowercase();
-    let (sess, initial_bytes): (Box<dyn ConsoleSession>, Vec<u8>) = match stype.as_str() {
-        "ssh" => {
-            let host = profile
-                .host
-                .clone()
-                .ok_or_else(|| "Profile missing 'host' for ssh".to_string())?;
-            let user = profile
-                .user
-                .clone()
-                .ok_or_else(|| "Profile missing 'user' for ssh".to_string())?;
-            let mut s = SshSession::connect(SshConnectParams {
-                host,
-                port: profile.port.unwrap_or(22),
-                user,
-                password: profile.password.clone(),
-                private_key_path: profile.private_key_path.clone(),
-                private_key_pem: None,
-                key_passphrase: None,
-            })
-            .await?;
-            let init = s.read(600).await.unwrap_or_default();
-            (Box::new(s), init)
-        }
-        "telnet" => {
-            let host = profile
-                .host
-                .clone()
-                .ok_or_else(|| "Profile missing 'host' for telnet".to_string())?;
-            let mut s = TelnetSession::connect(host, profile.port.unwrap_or(23)).await?;
-            let init = s.read(600).await.unwrap_or_default();
-            (Box::new(s), init)
-        }
-        "tcp" => {
-            let host = profile
-                .host
-                .clone()
-                .ok_or_else(|| "Profile missing 'host' for tcp".to_string())?;
-            let port = profile
-                .port
-                .ok_or_else(|| "Profile missing 'port' for tcp".to_string())?;
-            let mut s = RawTcpSession::connect(host, port).await?;
-            let init = s.read(300).await.unwrap_or_default();
-            (Box::new(s), init)
-        }
-        "serial" => {
-            let path = profile
-                .path
-                .clone()
-                .ok_or_else(|| "Profile missing 'path' for serial".to_string())?;
-            let s = SerialSession::connect(
-                path,
-                profile.baud.unwrap_or(115200),
-                profile.data_bits.unwrap_or(8),
-                profile.parity.as_deref().unwrap_or("none"),
-                profile.stop_bits.unwrap_or(1),
-                profile.flow_control.as_deref().unwrap_or("none"),
-            )?;
-            (Box::new(s), Vec::new())
-        }
-        "process" => {
-            let cmd = profile
-                .command
-                .clone()
-                .ok_or_else(|| "Profile missing 'command' for process".to_string())?;
-            let mut s = ProcessSession::connect(
-                cmd,
-                profile.args.clone().unwrap_or_default(),
-                profile.cwd.clone(),
-            )?;
-            let init = s.read(400).await.unwrap_or_default();
-            (Box::new(s), init)
-        }
-        "ingest" => {
-            let label = profile
-                .source_label
-                .clone()
-                .unwrap_or_else(|| profile.name.clone());
-            sessions
-                .create_ingest_session(session_id.clone(), label.clone())
-                .await;
-            return Ok(json!({
-                "session_id": session_id,
-                "session_type": "ingest",
-                "target": label,
-                "profile": profile.name
-            }));
-        }
-        other => return Err(format!("Unsupported profile session_type: '{}'", other)),
-    };
+    let (sess, initial_bytes, reconnect_spec): (Box<dyn ConsoleSession>, Vec<u8>, ReconnectSpec) =
+        match stype.as_str() {
+            "ssh" => {
+                let host = profile
+                    .host
+                    .clone()
+                    .ok_or_else(|| "Profile missing 'host' for ssh".to_string())?;
+                let user = profile
+                    .user
+                    .clone()
+                    .ok_or_else(|| "Profile missing 'user' for ssh".to_string())?;
+                let port = profile.port.unwrap_or(22);
+                let spec = ReconnectSpec::Ssh {
+                    host: host.clone(),
+                    port,
+                    user: user.clone(),
+                    password: profile.password.clone(),
+                    private_key_path: profile.private_key_path.clone(),
+                    private_key_pem: None,
+                    key_passphrase: None,
+                };
+                let mut s = SshSession::connect(SshConnectParams {
+                    host,
+                    port,
+                    user,
+                    password: profile.password.clone(),
+                    private_key_path: profile.private_key_path.clone(),
+                    private_key_pem: None,
+                    key_passphrase: None,
+                })
+                .await?;
+                let init = s.read(600).await.unwrap_or_default();
+                (Box::new(s), init, spec)
+            }
+            "telnet" => {
+                let host = profile
+                    .host
+                    .clone()
+                    .ok_or_else(|| "Profile missing 'host' for telnet".to_string())?;
+                let port = profile.port.unwrap_or(23);
+                let spec = ReconnectSpec::Telnet {
+                    host: host.clone(),
+                    port,
+                };
+                let mut s = TelnetSession::connect(host, port).await?;
+                let init = s.read(600).await.unwrap_or_default();
+                (Box::new(s), init, spec)
+            }
+            "tcp" => {
+                let host = profile
+                    .host
+                    .clone()
+                    .ok_or_else(|| "Profile missing 'host' for tcp".to_string())?;
+                let port = profile
+                    .port
+                    .ok_or_else(|| "Profile missing 'port' for tcp".to_string())?;
+                let spec = ReconnectSpec::Tcp {
+                    host: host.clone(),
+                    port,
+                };
+                let mut s = RawTcpSession::connect(host, port).await?;
+                let init = s.read(300).await.unwrap_or_default();
+                (Box::new(s), init, spec)
+            }
+            "serial" => {
+                let path = profile
+                    .path
+                    .clone()
+                    .ok_or_else(|| "Profile missing 'path' for serial".to_string())?;
+                let baud = profile.baud.unwrap_or(115200);
+                let data_bits = profile.data_bits.unwrap_or(8);
+                let parity = profile.parity.as_deref().unwrap_or("none").to_string();
+                let stop_bits = profile.stop_bits.unwrap_or(1);
+                let flow_control = profile.flow_control.as_deref().unwrap_or("none").to_string();
+                let spec = ReconnectSpec::Serial {
+                    path: path.clone(),
+                    baud,
+                    data_bits,
+                    parity: parity.clone(),
+                    stop_bits,
+                    flow_control: flow_control.clone(),
+                };
+                let s = SerialSession::connect(
+                    path,
+                    baud,
+                    data_bits,
+                    &parity,
+                    stop_bits,
+                    &flow_control,
+                )?;
+                (Box::new(s), Vec::new(), spec)
+            }
+            "process" => {
+                let cmd = profile
+                    .command
+                    .clone()
+                    .ok_or_else(|| "Profile missing 'command' for process".to_string())?;
+                let args = profile.args.clone().unwrap_or_default();
+                let cwd = profile.cwd.clone();
+                let spec = ReconnectSpec::Process {
+                    command: cmd.clone(),
+                    args: args.clone(),
+                    cwd: cwd.clone(),
+                };
+                let mut s = ProcessSession::connect(cmd, args, cwd)?;
+                let init = s.read(400).await.unwrap_or_default();
+                (Box::new(s), init, spec)
+            }
+            "ingest" => {
+                let label = profile
+                    .source_label
+                    .clone()
+                    .unwrap_or_else(|| profile.name.clone());
+                sessions
+                    .create_ingest_session(session_id.clone(), label.clone())
+                    .await;
+                return Ok(json!({
+                    "session_id": session_id,
+                    "session_type": "ingest",
+                    "target": label,
+                    "profile": profile.name
+                }));
+            }
+            other => return Err(format!("Unsupported profile session_type: '{}'", other)),
+        };
 
     let target = sess.target().to_string();
     let s_type = sess.session_type();
     sessions.insert(session_id.clone(), sess).await;
+    sessions.set_reconnect_spec(&session_id, reconnect_spec).await;
     sessions
         .record_event(
             &session_id,
@@ -861,6 +900,15 @@ impl ConsoleMcpServer {
         let port = args.port.unwrap_or(22);
         let initial_wait_ms = args.initial_wait_ms.unwrap_or(600);
 
+        let reconnect_spec = ReconnectSpec::Ssh {
+            host: args.host.clone(),
+            port,
+            user: args.user.clone(),
+            password: args.password.clone(),
+            private_key_path: args.private_key_path.clone(),
+            private_key_pem: args.private_key_pem.clone(),
+            key_passphrase: args.key_passphrase.clone(),
+        };
         let mut sess = match SshSession::connect(SshConnectParams {
             host: args.host,
             port,
@@ -883,6 +931,9 @@ impl ConsoleMcpServer {
 
         self.sessions
             .insert(session_id.clone(), Box::new(sess))
+            .await;
+        self.sessions
+            .set_reconnect_spec(&session_id, reconnect_spec)
             .await;
         self.sessions
             .record_event(
@@ -931,6 +982,10 @@ impl ConsoleMcpServer {
         let port = args.port.unwrap_or(23);
         let initial_wait_ms = args.initial_wait_ms.unwrap_or(600);
 
+        let reconnect_spec = ReconnectSpec::Telnet {
+            host: args.host.clone(),
+            port,
+        };
         let mut sess = match TelnetSession::connect(args.host, port).await {
             Ok(s) => s,
             Err(e) => return err_text(e),
@@ -943,6 +998,9 @@ impl ConsoleMcpServer {
 
         self.sessions
             .insert(session_id.clone(), Box::new(sess))
+            .await;
+        self.sessions
+            .set_reconnect_spec(&session_id, reconnect_spec)
             .await;
         self.sessions
             .record_event(
@@ -994,6 +1052,14 @@ impl ConsoleMcpServer {
         let stop_bits = args.stop_bits.unwrap_or(1);
         let flow_control = args.flow_control.unwrap_or_else(|| "none".to_string());
 
+        let reconnect_spec = ReconnectSpec::Serial {
+            path: args.path.clone(),
+            baud,
+            data_bits,
+            parity: parity.clone(),
+            stop_bits,
+            flow_control: flow_control.clone(),
+        };
         let sess = match SerialSession::connect(
             args.path,
             baud,
@@ -1009,6 +1075,9 @@ impl ConsoleMcpServer {
         let target = sess.target().to_string();
         self.sessions
             .insert(session_id.clone(), Box::new(sess))
+            .await;
+        self.sessions
+            .set_reconnect_spec(&session_id, reconnect_spec)
             .await;
         self.sessions
             .record_event(
@@ -1623,9 +1692,8 @@ impl ConsoleMcpServer {
         };
         let owned = self.sessions.list_owned_tmux_sessions(&args.session_id).await;
         let shell_cmd = concat!(
-            "echo __TMUX_LS__; tmux ls -F \"#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
-            "echo __TMUX_WIN__; tmux list-windows -a -F \"#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true; ",
-            "echo __TMUX_END__\n"
+            "tmux ls -F \"__TS__|#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
+            "tmux list-windows -a -F \"__TW__|#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true\n"
         );
         let mut guard = sess_arc.lock().await;
         if let Err(e) = guard.send(shell_cmd.as_bytes()).await {
@@ -1637,42 +1705,56 @@ impl ConsoleMcpServer {
 
         let mut sessions_out = Vec::new();
         let mut windows_out = Vec::new();
-        let mut mode = 0u8;
         for line in raw.lines() {
             let l = line.trim();
-            if l == "__TMUX_LS__" {
-                mode = 1;
+            if l.contains("#{session_name}") || l.contains("tmux ls") || l.contains("tmux list-windows") {
                 continue;
-            } else if l == "__TMUX_WIN__" {
-                mode = 2;
-                continue;
-            } else if l == "__TMUX_END__" {
-                break;
             }
-            if mode == 1 {
-                let parts: Vec<&str> = l.split('|').collect();
-                if parts.len() >= 3 && !parts[0].is_empty() && !parts[0].contains("echo ") {
+            if let Some(rest) = l.strip_prefix("__TS__|") {
+                let parts: Vec<&str> = rest.split('|').collect();
+                if parts.len() >= 3 && !parts[0].is_empty() {
                     let name = parts[0].to_string();
-                    sessions_out.push(json!({
-                        "name": name,
-                        "windows": parts[1].parse::<u32>().unwrap_or(1),
-                        "attached": parts[2] != "0",
-                        "owned": owned.contains(&name),
-                    }));
+                    if !sessions_out.iter().any(|s: &serde_json::Value| s["name"] == name) {
+                        sessions_out.push(json!({
+                            "name": name,
+                            "windows": parts[1].parse::<u32>().unwrap_or(1),
+                            "attached": parts[2] != "0",
+                            "owned": owned.contains(&name),
+                        }));
+                    }
                 }
-            } else if mode == 2 {
-                let parts: Vec<&str> = l.split('|').collect();
-                if parts.len() >= 5 && !parts[0].is_empty() && !parts[0].contains("echo ") {
+            } else if let Some(rest) = l.strip_prefix("__TW__|") {
+                let parts: Vec<&str> = rest.split('|').collect();
+                if parts.len() >= 5 && !parts[0].is_empty() {
                     let sess_name = parts[0];
                     let win_idx = parts[1];
-                    windows_out.push(json!({
-                        "session": sess_name,
-                        "index": win_idx,
-                        "name": parts[2],
-                        "active": parts[3] == "1",
-                        "command": parts[4],
-                        "target": format!("{}:{}", sess_name, win_idx),
-                    }));
+                    let target = format!("{}:{}", sess_name, win_idx);
+                    if !windows_out.iter().any(|w: &serde_json::Value| w["target"] == target) {
+                        windows_out.push(json!({
+                            "session": sess_name,
+                            "index": win_idx,
+                            "name": parts[2],
+                            "active": parts[3] == "1",
+                            "command": parts[4],
+                            "target": target,
+                        }));
+                    }
+                }
+            }
+        }
+        if sessions_out.is_empty() && !windows_out.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for w in &windows_out {
+                if let Some(sname) = w["session"].as_str() {
+                    if seen.insert(sname.to_string()) {
+                        let cnt = windows_out.iter().filter(|x| x["session"] == sname).count() as u32;
+                        sessions_out.push(json!({
+                            "name": sname,
+                            "windows": cnt,
+                            "attached": false,
+                            "owned": owned.contains(&sname.to_string()),
+                        }));
+                    }
                 }
             }
         }
@@ -2006,6 +2088,10 @@ impl ConsoleMcpServer {
         };
         let initial_wait_ms = args.initial_wait_ms.unwrap_or(300);
 
+        let reconnect_spec = ReconnectSpec::Tcp {
+            host: args.host.clone(),
+            port: args.port,
+        };
         let mut sess = match RawTcpSession::connect(args.host, args.port).await {
             Ok(s) => s,
             Err(e) => return err_text(e),
@@ -2018,6 +2104,9 @@ impl ConsoleMcpServer {
 
         self.sessions
             .insert(session_id.clone(), Box::new(sess))
+            .await;
+        self.sessions
+            .set_reconnect_spec(&session_id, reconnect_spec)
             .await;
         self.sessions
             .record_event(
@@ -2066,6 +2155,11 @@ impl ConsoleMcpServer {
         let initial_wait_ms = args.initial_wait_ms.unwrap_or(400);
         let cmd_args = args.args.unwrap_or_default();
 
+        let reconnect_spec = ReconnectSpec::Process {
+            command: args.command.clone(),
+            args: cmd_args.clone(),
+            cwd: args.cwd.clone(),
+        };
         let mut sess = match ProcessSession::connect(args.command, cmd_args, args.cwd) {
             Ok(s) => s,
             Err(e) => return err_text(e),
@@ -2078,6 +2172,9 @@ impl ConsoleMcpServer {
 
         self.sessions
             .insert(session_id.clone(), Box::new(sess))
+            .await;
+        self.sessions
+            .set_reconnect_spec(&session_id, reconnect_spec)
             .await;
         self.sessions
             .record_event(
@@ -2676,7 +2773,8 @@ impl ServerHandler for ConsoleMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "Persistent Streamable HTTP MCP server for SSH, Telnet, Serial, Raw TCP (J-Link RTT/OpenOCD/QEMU), Local Process (adb/gdb/probe-rs), and Read-Only Ingest sessions. \
              Multi-agent: pass agent_id, use session_acquire/session_release to avoid races, session_history to see another agent's progress, and tmux_new_pane/tmux_send/tmux_capture for isolated panes. \
-             Embedded: use serial_autoboot_interrupt (e.g. key='03', is_hex=true for Ctrl+C) to catch U-Boot '=>', serial_control for DTR/RTS/Break/baud/reset, wait_for_regex for fast prompt return, session_wait (with keywords/regex/preset/quiet_ms/since_event_id) for long-running tasks without polling session_read, and read_as_hex for binary frames. \
+             Long-running tasks (>2 min): avoid repeated schedule/session_read polling in the main conversation; instead delegate to a lightweight subagent (e.g. Model='flash_lite') that loops session_wait (with keywords/regex/preset/quiet_ms/since_event_id and max_chars=500) until matched or closed. \
+             Embedded: use serial_autoboot_interrupt (e.g. key='03', is_hex=true for Ctrl+C) to catch U-Boot '=>', serial_control for DTR/RTS/Break/baud/reset, wait_for_regex for fast prompt return, and read_as_hex for binary frames. \
              Archives: histories auto-compress at 200 MiB (20 MiB chunks) and on shutdown; use archive_list, archive_search, archive_read, archive_flush to review history in memory.",
         )
     }

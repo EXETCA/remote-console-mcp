@@ -48,6 +48,7 @@ pub fn web_router(sessions: Arc<SessionManager>, profiles: Arc<ProfileStore>) ->
         .route("/api/sessions/connect", post(api_connect_direct))
         .route("/api/sessions/{id}/history", get(api_session_history))
         .route("/api/sessions/{id}/events", get(api_session_events))
+        .route("/api/sessions/{id}/spectator", get(api_session_spectator))
         .route("/api/sessions/{id}/send", post(api_session_send))
         .route("/api/sessions/{id}/read", post(api_session_read))
         .route("/api/sessions/{id}/close", post(api_session_close))
@@ -126,6 +127,38 @@ async fn api_session_events(
     });
 
     Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
+}
+
+async fn api_session_spectator(
+    State(st): State<WebState>,
+    Path(id): Path<String>,
+) -> Response {
+    let (snapshot, rx) = match st.sessions.subscribe_spectator(&id).await {
+        Ok(res) => res,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    };
+
+    let init_stream = tokio_stream::once(Ok::<Event, Infallible>(
+        Event::default()
+            .event("spectator_init")
+            .data(json!({ "text": snapshot }).to_string()),
+    ));
+    let live_stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(chunk) => Some(Ok::<Event, Infallible>(
+            Event::default()
+                .event("spectator_chunk")
+                .data(json!({ "text": chunk }).to_string()),
+        )),
+        Err(_) => None,
+    });
+
+    Sse::new(tokio_stream::StreamExt::chain(init_stream, live_stream))
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
@@ -978,48 +1011,61 @@ async fn run_tmux_cmd_web(st: &WebState, id: &str, cmd: &str, wait_ms: u64) -> R
 async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Response {
     let owned = st.sessions.list_owned_tmux_sessions(&id).await;
     let cmd = concat!(
-        "echo __TMUX_LS__; tmux ls -F \"#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
-        "echo __TMUX_WIN__; tmux list-windows -a -F \"#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true; ",
-        "echo __TMUX_END__\n"
+        "tmux ls -F \"__TS__|#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
+        "tmux list-windows -a -F \"__TW__|#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true\n"
     );
     match run_tmux_cmd_web(&st, &id, cmd, 700).await {
         Ok(raw) => {
             let mut sessions = Vec::new();
             let mut windows = Vec::new();
-            let mut mode = 0u8;
             for line in raw.lines() {
                 let l = line.trim();
-                if l == "__TMUX_LS__" {
-                    mode = 1;
+                if l.contains("#{session_name}") || l.contains("tmux ls") || l.contains("tmux list-windows") {
                     continue;
-                } else if l == "__TMUX_WIN__" {
-                    mode = 2;
-                    continue;
-                } else if l == "__TMUX_END__" {
-                    break;
                 }
-                if mode == 1 {
-                    let p: Vec<&str> = l.split('|').collect();
-                    if p.len() >= 3 && !p[0].is_empty() && !p[0].contains("echo ") {
+                if let Some(rest) = l.strip_prefix("__TS__|") {
+                    let p: Vec<&str> = rest.split('|').collect();
+                    if p.len() >= 3 && !p[0].is_empty() {
                         let name = p[0].to_string();
-                        sessions.push(json!({
-                            "name": name,
-                            "windows": p[1].parse::<u32>().unwrap_or(1),
-                            "attached": p[2] != "0",
-                            "owned": owned.contains(&name),
-                        }));
+                        if !sessions.iter().any(|s: &serde_json::Value| s["name"] == name) {
+                            sessions.push(json!({
+                                "name": name,
+                                "windows": p[1].parse::<u32>().unwrap_or(1),
+                                "attached": p[2] != "0",
+                                "owned": owned.contains(&name),
+                            }));
+                        }
                     }
-                } else if mode == 2 {
-                    let p: Vec<&str> = l.split('|').collect();
-                    if p.len() >= 5 && !p[0].is_empty() && !p[0].contains("echo ") {
-                        windows.push(json!({
-                            "session": p[0],
-                            "index": p[1],
-                            "name": p[2],
-                            "active": p[3] == "1",
-                            "command": p[4],
-                            "target": format!("{}:{}", p[0], p[1]),
-                        }));
+                } else if let Some(rest) = l.strip_prefix("__TW__|") {
+                    let p: Vec<&str> = rest.split('|').collect();
+                    if p.len() >= 5 && !p[0].is_empty() {
+                        let target = format!("{}:{}", p[0], p[1]);
+                        if !windows.iter().any(|w: &serde_json::Value| w["target"] == target) {
+                            windows.push(json!({
+                                "session": p[0],
+                                "index": p[1],
+                                "name": p[2],
+                                "active": p[3] == "1",
+                                "command": p[4],
+                                "target": target,
+                            }));
+                        }
+                    }
+                }
+            }
+            if sessions.is_empty() && !windows.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                for w in &windows {
+                    if let Some(sname) = w["session"].as_str() {
+                        if seen.insert(sname.to_string()) {
+                            let cnt = windows.iter().filter(|x| x["session"] == sname).count() as u32;
+                            sessions.push(json!({
+                                "name": sname,
+                                "windows": cnt,
+                                "attached": false,
+                                "owned": owned.contains(&sname.to_string()),
+                            }));
+                        }
                     }
                 }
             }
