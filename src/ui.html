@@ -1006,7 +1006,7 @@
       renderEvents(true);
 
       if (data.status === 'active') {
-        if (data.session_type === 'ssh') {
+        if (data.session_type !== 'ingest') {
           refreshTmuxList(id).catch(() => {});
         }
         const es = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events`);
@@ -1260,7 +1260,7 @@
       el.ctrlCBtn.disabled = !isActive;
       el.readNowBtn.disabled = !isActive;
       el.fsBtn.disabled = !(isActive && el.currentTitle.textContent.includes('(SSH)'));
-      el.tmuxBtn.disabled = !(isActive && el.currentTitle.textContent.includes('(SSH)'));
+      el.tmuxBtn.disabled = !(isActive && !el.currentTitle.textContent.includes('(INGEST)'));
       el.closeSessBtn.disabled = !isActive;
       el.exportLogBtn.disabled = !(state.selectedId || state.selectedArchiveId);
     }
@@ -1891,44 +1891,64 @@
       const data = await res.json();
       const sessions = data.sessions || [];
       const windows = data.windows || [];
-      el.tmuxCount.textContent = String(sessions.length);
-      if (sessions.length === 0) {
-        el.tmuxList.innerHTML = '<div style="color:var(--text-muted);font-size:12px;">远端暂无运行中的 tmux 会话 (可在上方新建)</div>';
+      const panes = data.panes || [];
+      const items = panes.length > 0 ? panes.map(p => ({
+        target: p.target,
+        session: p.session,
+        name: p.window_name,
+        command: p.command,
+        attached: (sessions.find(s => s.name === p.session) || {}).attached || false,
+        owned: (sessions.find(s => s.name === p.session) || {}).owned || false,
+      })) : windows.map(w => ({
+        target: w.target,
+        session: w.session,
+        name: w.name,
+        command: w.command,
+        attached: (sessions.find(s => s.name === w.session) || {}).attached || false,
+        owned: (sessions.find(s => s.name === w.session) || {}).owned || false,
+      }));
+      el.tmuxCount.textContent = String(items.length);
+      if (items.length === 0) {
+        el.tmuxList.innerHTML = '<div style="color:var(--text-muted);font-size:12px;">远端暂无运行中的 tmux 窗口 (可在上方新建)</div>';
         return;
       }
-      el.tmuxList.innerHTML = sessions.map(s => {
-        const wins = windows.filter(w => w.session === s.name);
-        const badge = s.owned ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(56,139,253,0.2);color:#58a6ff;">本会话创建</span>' : '';
-        const winHtml = wins.map(w => {
-          const isSel = activeTmuxTarget === w.target;
-          return `<div class="tmux-win-item" data-target="${escapeHtml(w.target)}" style="cursor:pointer;padding:6px 8px;margin-top:4px;border-radius:5px;border:1px solid ${isSel ? 'var(--accent)' : 'var(--border)'};background:${isSel ? 'rgba(56,139,253,0.12)' : 'var(--bg)'};display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:12px;">
-            <span>${escapeHtml(w.target)} (${escapeHtml(w.name)})</span>
-            <span style="color:var(--text-muted);font-size:11px;">${escapeHtml(w.command)}</span>
-          </div>`;
-        }).join('');
-        return `<div style="border:1px solid var(--border);border-radius:6px;padding:8px;background:rgba(255,255,255,0.02);">
+      el.tmuxList.innerHTML = items.map(item => {
+        const isSel = activeTmuxTarget === item.target;
+        const statusBadge = item.attached
+          ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(46,160,67,0.2);color:#3fb950;">已附着</span>'
+          : '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(139,148,158,0.18);color:var(--text-muted);">后台</span>';
+        const ownedBadge = item.owned
+          ? '<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(56,139,253,0.2);color:#58a6ff;">本会话</span>'
+          : '';
+        return `<div class="tmux-win-item" data-target="${escapeHtml(item.target)}" style="cursor:pointer;padding:8px 10px;border-radius:6px;border:1px solid ${isSel ? 'var(--accent)' : 'var(--border)'};background:${isSel ? 'rgba(56,139,253,0.12)' : 'rgba(255,255,255,0.02)'};display:flex;flex-direction:column;gap:4px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-            <strong style="font-family:var(--mono);font-size:12px;">${escapeHtml(s.name)} (${s.windows}w) ${badge}</strong>
-            <button class="danger tmux-kill-sess-btn" data-sess="${escapeHtml(s.name)}" style="font-size:11px;padding:2px 6px;">Kill 会话</button>
+            <strong style="font-family:var(--mono);font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.target)} · ${escapeHtml(item.name)}</strong>
+            <div style="display:flex;gap:4px;align-items:center;flex-shrink:0;">
+              ${statusBadge}${ownedBadge}
+              <button class="danger tmux-kill-win-card-btn" data-target="${escapeHtml(item.target)}" style="font-size:11px;padding:1px 6px;white-space:nowrap;">关闭</button>
+            </div>
           </div>
-          ${winHtml}
+          <div style="font-family:var(--mono);font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between;">
+            <span>会话: ${escapeHtml(item.session)}</span>
+            <span>进程: ${escapeHtml(item.command)}</span>
+          </div>
         </div>`;
       }).join('');
 
       el.tmuxList.querySelectorAll('.tmux-win-item').forEach(node => {
         node.addEventListener('click', () => selectTmuxWindow(node.dataset.target));
       });
-      el.tmuxList.querySelectorAll('.tmux-kill-sess-btn').forEach(btn => {
+      el.tmuxList.querySelectorAll('.tmux-kill-win-card-btn').forEach(btn => {
         btn.addEventListener('click', async (e) => {
           e.stopPropagation();
-          const sname = btn.dataset.sess;
-          if (!confirm(`确定结束远端 tmux 会话 "${sname}"？`)) return;
+          const tgt = btn.dataset.target;
+          if (!confirm(`确定关闭 TMUX 窗口 "${tgt}"？`)) return;
           await fetch(`/api/sessions/${encodeURIComponent(id)}/tmux/kill`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ target: sname, kind: 'session' }),
+            body: JSON.stringify({ target: tgt, kind: 'window' }),
           });
-          if (activeTmuxTarget && activeTmuxTarget.startsWith(sname + ':')) {
+          if (activeTmuxTarget === tgt) {
             activeTmuxTarget = null;
             el.tmuxTargetTitle.textContent = '未选择 TMUX 窗口';
             el.tmuxOutput.textContent = '';

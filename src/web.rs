@@ -1000,27 +1000,50 @@ fn validate_tmux_target_web(s: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-async fn run_tmux_cmd_web(st: &WebState, id: &str, cmd: &str, wait_ms: u64) -> Result<String, String> {
+async fn run_tmux_cmd_web(st: &WebState, id: &str, cmd: &str, marker: Option<&str>, timeout_ms: u64) -> Result<String, String> {
     let sess_arc = st.sessions.get(id).await?;
     let mut guard = sess_arc.lock().await;
     guard.send(cmd.as_bytes()).await?;
-    let bytes = guard.read(wait_ms).await.unwrap_or_default();
-    Ok(String::from_utf8_lossy(&bytes).to_string())
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut acc = String::new();
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let step = rem.min(std::time::Duration::from_millis(200)).as_millis() as u64;
+        if let Ok(bytes) = guard.read(step.max(50)).await {
+            if !bytes.is_empty() {
+                acc.push_str(&String::from_utf8_lossy(&bytes));
+                if let Some(m) = marker {
+                    if acc.lines().any(|l| l.trim() == m) {
+                        break;
+                    }
+                }
+            }
+        }
+        if marker.is_none() && !acc.is_empty() && tokio::time::Instant::now() + std::time::Duration::from_millis(150) >= deadline {
+            break;
+        }
+    }
+    Ok(acc)
 }
 
 async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Response {
     let owned = st.sessions.list_owned_tmux_sessions(&id).await;
     let cmd = concat!(
         "tmux ls -F \"__TS__|#{session_name}|#{session_windows}|#{session_attached}\" 2>/dev/null || true; ",
-        "tmux list-windows -a -F \"__TW__|#{session_name}|#{window_index}|#{window_name}|#{window_active}|#{pane_current_command}\" 2>/dev/null || true\n"
+        "tmux list-panes -a -F \"__TP__|#{session_name}|#{window_index}|#{window_name}|#{pane_index}|#{pane_id}|#{pane_active}|#{pane_current_command}\" 2>/dev/null || true; ",
+        "printf '__TMUX_DONE__\\n'\n"
     );
-    match run_tmux_cmd_web(&st, &id, cmd, 700).await {
+    match run_tmux_cmd_web(&st, &id, cmd, Some("__TMUX_DONE__"), 2500).await {
         Ok(raw) => {
             let mut sessions = Vec::new();
             let mut windows = Vec::new();
+            let mut panes = Vec::new();
             for line in raw.lines() {
                 let l = line.trim();
-                if l.contains("#{session_name}") || l.contains("tmux ls") || l.contains("tmux list-windows") {
+                if l.contains("#{session_name}") || l.contains("tmux ls") || l.contains("tmux list-panes") || l.contains("printf ") {
                     continue;
                 }
                 if let Some(rest) = l.strip_prefix("__TS__|") {
@@ -1036,18 +1059,38 @@ async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Re
                             }));
                         }
                     }
-                } else if let Some(rest) = l.strip_prefix("__TW__|") {
+                } else if let Some(rest) = l.strip_prefix("__TP__|") {
                     let p: Vec<&str> = rest.split('|').collect();
-                    if p.len() >= 5 && !p[0].is_empty() {
-                        let target = format!("{}:{}", p[0], p[1]);
-                        if !windows.iter().any(|w: &serde_json::Value| w["target"] == target) {
+                    if p.len() >= 7 && !p[0].is_empty() {
+                        let sess_name = p[0];
+                        let win_idx = p[1];
+                        let win_name = p[2];
+                        let pane_idx = p[3];
+                        let pane_id = p[4];
+                        let active = p[5] == "1";
+                        let command = p[6];
+                        let win_target = format!("{}:{}", sess_name, win_idx);
+                        let pane_target = format!("{}:{}.{}", sess_name, win_idx, pane_idx);
+                        if !windows.iter().any(|w: &serde_json::Value| w["target"] == win_target) {
                             windows.push(json!({
-                                "session": p[0],
-                                "index": p[1],
-                                "name": p[2],
-                                "active": p[3] == "1",
-                                "command": p[4],
-                                "target": target,
+                                "session": sess_name,
+                                "index": win_idx,
+                                "name": win_name,
+                                "active": active,
+                                "command": command,
+                                "target": win_target,
+                            }));
+                        }
+                        if !panes.iter().any(|pn: &serde_json::Value| pn["pane_id"] == pane_id) {
+                            panes.push(json!({
+                                "session": sess_name,
+                                "window_index": win_idx,
+                                "window_name": win_name,
+                                "pane_index": pane_idx,
+                                "pane_id": pane_id,
+                                "active": active,
+                                "command": command,
+                                "target": pane_target,
                             }));
                         }
                     }
@@ -1069,7 +1112,7 @@ async fn api_tmux_list(State(st): State<WebState>, Path(id): Path<String>) -> Re
                     }
                 }
             }
-            Json(json!({ "sessions": sessions, "windows": windows })).into_response()
+            Json(json!({ "sessions": sessions, "windows": windows, "panes": panes })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -1101,12 +1144,12 @@ async fn api_tmux_new(
         .map(|c| format!(" '{}'", c.replace('\'', "'\\''")))
         .unwrap_or_default();
     let cmd = format!(
-        "if tmux has-session -t {s} 2>/dev/null; then tmux new-window -d -t {s} -n {w}{c}; else tmux new-session -d -s {s} -n {w}{c}; fi; echo __TMUX_READY__\n",
+        "if tmux has-session -t {s} 2>/dev/null; then tmux new-window -d -t {s} -n {w}{c}; else tmux new-session -d -s {s} -n {w}{c}; fi; printf '__TMUX_READY__\\n'\n",
         s = sess_name,
         w = pane_name,
         c = init_cmd
     );
-    match run_tmux_cmd_web(&st, &id, &cmd, 700).await {
+    match run_tmux_cmd_web(&st, &id, &cmd, Some("__TMUX_READY__"), 1500).await {
         Ok(_) => {
             st.sessions.track_tmux_session(&id, &sess_name).await;
             Json(json!({ "status": "ok", "target": format!("{}:{}", sess_name, pane_name) })).into_response()
@@ -1132,10 +1175,10 @@ async fn api_tmux_capture(
     };
     let lines = q.lines.unwrap_or(120).clamp(10, 500);
     let cmd = format!(
-        "echo __CAP_BEGIN__; tmux capture-pane -t {} -p -S -{} 2>/dev/null || true; echo __CAP_END__\n",
+        "printf '__CAP_BEGIN__\\n'; tmux capture-pane -t {} -J -p -S -{} 2>/dev/null || true; printf '__CAP_END__\\n'\n",
         target, lines
     );
-    match run_tmux_cmd_web(&st, &id, &cmd, 700).await {
+    match run_tmux_cmd_web(&st, &id, &cmd, Some("__CAP_END__"), 2000).await {
         Ok(raw) => {
             let mut out = String::new();
             let mut in_cap = false;
@@ -1176,7 +1219,7 @@ async fn api_tmux_send(
     };
     let escaped = req.command.replace('\'', "'\\''");
     let cmd = format!("tmux send-keys -t {} '{}' C-m\n", target, escaped);
-    match run_tmux_cmd_web(&st, &id, &cmd, 400).await {
+    match run_tmux_cmd_web(&st, &id, &cmd, None, 350).await {
         Ok(_) => Json(json!({ "status": "ok", "target": target })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -1204,7 +1247,7 @@ async fn api_tmux_kill(
     } else {
         format!("tmux kill-window -t {} 2>/dev/null || true\n", target)
     };
-    match run_tmux_cmd_web(&st, &id, &cmd, 400).await {
+    match run_tmux_cmd_web(&st, &id, &cmd, None, 350).await {
         Ok(_) => Json(json!({ "status": "killed", "target": target })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
